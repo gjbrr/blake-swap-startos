@@ -8,10 +8,17 @@ BLAKE Swap is an operator-driven StartOS package for coordinating and executing
 BLAKE/BTC atomic swaps using external chain providers and configurable Nostr
 relays.
 
-The package uses the existing BLAKE Swap engine and CLI. It persists swap state
-and its Nostr participant identity in the package volume, uses a StartOS Bitcoin
-Knots service as the BLAKE-chain provider, and connects to an explicitly
-configured ordinary Bitcoin Core RPC provider for BTC.
+The package runs the BLAKE Swap engine and CLI, and the two chain-facing services
+the app needs: the nostrino gateway, which serves the chain data a browser wallet
+reads through a Nostr tunnel, and the filter publisher, which writes verified
+BIP157 filter batches to the same relay the trade events use. Both are the
+nostrino binaries built from a pinned commit into this image; their settings and
+the keys a relay policy has to authorise are in `config/publisher.json` and the
+Publisher Status action.
+
+It persists swap state and its Nostr participant identity in the package volume,
+uses a StartOS Bitcoin Knots service as the BLAKE-chain provider, and connects to
+an explicitly configured ordinary Bitcoin Core RPC provider for BTC.
 
 Initial BLAKE HTLC funding remains an explicit operator action. Post-funding
 settlement and recovery can be resumed through guarded actions. Nostr is used

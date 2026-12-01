@@ -1029,4 +1029,4 @@ export default {
     253: 'Candidates',
     254: 'Market take discovery returned an invalid take ID.',
   },
-} satisfies Record<string, LangDict>
+} satisfies Record<string, Partial<LangDict>>

@@ -269,6 +269,18 @@ const dict = {
   'More than one valid counterparty take exists. No take was selected automatically. Re-run this action with the exact Take ID you want.': 252,
   'Candidates': 253,
   'Market take discovery returned an invalid take ID.': 254,
+
+  // actions/publisherStatus.ts
+  'Publisher Status': 255,
+  'Relay': 256,
+  'Gateway Key': 257,
+  'Authorise this key for kind 30333 on the relay.': 258,
+  'The gateway identity is unreadable.': 259,
+  'Publisher Key': 260,
+  'Authorise this key for kind 3050 on the relay.': 261,
+  'The publisher identity is unreadable.': 262,
+  'Published': 264,
+  'Report the keys a relay policy has to authorise and the heights each chain has published.': 265,
 } as const
 
 /**

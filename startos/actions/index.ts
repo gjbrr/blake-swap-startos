@@ -31,6 +31,7 @@ import { takeOffer } from './takeOffer'
 import { acceptTake } from './acceptTake'
 import { acceptMatch } from './acceptMatch'
 import { acceptReverseSwapOffer } from './acceptReverseSwapOffer'
+import { publisherStatus } from './publisherStatus'
 
 export const actions = sdk.Actions.of()
   .addAction(verifyEngine)
@@ -62,3 +63,4 @@ export const actions = sdk.Actions.of()
   .addAction(reconcileSwap)
   .addAction(resumeSwap)
   .addAction(checkBtcRpc)
+  .addAction(publisherStatus)
