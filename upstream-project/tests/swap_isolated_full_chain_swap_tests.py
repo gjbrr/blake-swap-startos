@@ -11,20 +11,58 @@ import sys
 import tempfile
 from pathlib import Path
 
+import node_config
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 
 SWAP_V2 = SRC / "swap_v2.py"
 
-OLD_KEYS = (
-    Path.home()
-    / ".blake-swaps-v2"
-    / "nostr-keys"
-)
+#
+# Source directory for the two participant Nostr identities this suite
+# uses. Override with BLAKE_SWAP_TEST_KEY_DIR (or BLAKE_SWAP_NOSTR_KEY_DIR).
+#
+# These keys sign real events published to real relays, so this suite
+# deliberately does NOT fabricate fallback keys: that would publish
+# events under a publicly-known private key.
+#
+OLD_KEYS = Path(
+    os.environ.get(
+        "BLAKE_SWAP_TEST_KEY_DIR",
+        os.environ.get(
+            "BLAKE_SWAP_NOSTR_KEY_DIR",
+            Path.home() / ".blake-swaps-v2" / "nostr-keys",
+        ),
+    )
+).expanduser()
+
+SKIP_EXIT_CODE = 77
 
 PASS = 0
 FAIL = 0
+
+
+def skip(reason):
+    """
+    Abort with the conventional "prerequisites absent" exit code.
+
+    SystemExit is not an Exception, so this passes through the
+    `except Exception` guards in main() unchanged.
+    """
+    print()
+    print("=" * 72)
+    print(f"SKIP: {reason}")
+    print("=" * 72)
+    print("This suite was NOT run. It negotiates over real Nostr relays")
+    print("and needs two existing participant keys.")
+    print()
+    print(f"  key directory: {OLD_KEYS}")
+    print()
+    print("Set BLAKE_SWAP_TEST_KEY_DIR to a directory containing")
+    print("alice.key and bob.key, then re-run. See tests/README.md.")
+    print()
+    raise SystemExit(SKIP_EXIT_CODE)
 
 
 def ok(name):
@@ -53,6 +91,12 @@ def run_swap(
         "PYTHONPATH": str(SRC),
     })
 
+    #
+    # Point the engine at the resolved chain nodes rather than its
+    # built-in defaults, which only exist on the author's host.
+    #
+    env.update(node_config.node_env())
+
     p = subprocess.run(
         [
             sys.executable,
@@ -76,10 +120,8 @@ def run_swap(
 def install_key(root, role):
     source = OLD_KEYS / f"{role}.key"
 
-    require(
-        source.exists(),
-        f"missing source Nostr key: {source}",
-    )
+    if not source.exists():
+        skip(f"missing source Nostr key: {source}")
 
     key_dir = root / "nostr-keys"
     key_dir.mkdir(
@@ -98,11 +140,13 @@ def install_key(root, role):
 
 
 def state_path(root, role, swap_id):
-    return (
-        root
-        / role
-        / f"{swap_id}.json"
-    )
+    """
+    Local swap record path.
+
+    BLAKE_SWAP_STATE_DIR is already the participant-local root, so the
+    protocol role is not a directory level.
+    """
+    return root / f"{swap_id}.json"
 
 
 def load_state(root, role, swap_id):
@@ -127,22 +171,33 @@ def assert_no_peer_state(
     bob_root,
     swap_id,
 ):
+    #
+    # Both hosts legitimately hold a record for the same swap ID, so
+    # isolation is proven by content and by key material rather than by
+    # the file name: Alice's record carries the secret, Bob's must not,
+    # and neither host holds the other's Nostr private key.
+    #
+    alice = load_state(alice_root, "alice", swap_id)
+    bob = load_state(bob_root, "bob", swap_id)
+
     require(
-        not state_path(
-            alice_root,
-            "bob",
-            swap_id,
-        ).exists(),
-        "Alice root contains Bob state",
+        bool(alice.get("secret_hex")),
+        "Alice record does not hold the swap secret",
     )
 
     require(
-        not state_path(
-            bob_root,
-            "alice",
-            swap_id,
-        ).exists(),
-        "Bob root contains Alice state",
+        not bob.get("secret_hex"),
+        "Bob record holds the swap secret",
+    )
+
+    require(
+        not (alice_root / "nostr-keys" / "bob.key").exists(),
+        "Alice root contains Bob's Nostr private key",
+    )
+
+    require(
+        not (bob_root / "nostr-keys" / "alice.key").exists(),
+        "Bob root contains Alice's Nostr private key",
     )
 
 
@@ -157,6 +212,8 @@ def assert_file_transport_unused(root):
 
 
 def main():
+    node_config.require_node_config()
+
     base = Path(
         tempfile.mkdtemp(
             prefix="blake-full-isolated-"
@@ -210,7 +267,7 @@ def main():
         p = run_swap(
             "new",
             "--blake",
-            "10",
+            "0.001",
             "--sats",
             "25000",
             role="alice",
@@ -236,9 +293,16 @@ def main():
             state_dir=alice_root,
         )
 
+        #
+        # Direct (non-market) handshake: no maker-signed market match
+        # authenticates the author, and the expected author is
+        # established out of band by this test installing Alice's key.
+        # The unpinned path is therefore chosen explicitly.
+        #
         run_swap(
             "accept-offer",
             swap_id,
+            "--allow-unpinned-author",
             role="bob",
             state_dir=bob_root,
         )

@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 
 import re
+import sys
+import tempfile
 import time
+from pathlib import Path
 
 import swap_protocol_tests as h
 
@@ -33,6 +36,39 @@ def scan_blocks(output: str, chain: str) -> int:
     return int(
         m.group(3)
     )
+
+
+def discovery_work(output: str, chain: str):
+    """
+    How the engine found the funding: ("observed", 0) or ("scan", blocks).
+
+    The watch-only wallet answers this without reading the chain's history
+    at all, which is the point: recovery work must not grow with the age of
+    the chain. The bounded scan is the fallback for when that observation is
+    unavailable, and it must stay bounded too.
+    """
+    #
+    # The observation path prints one line either way: the outpoint when it
+    # worked, or "wallet unavailable" when it could not be used. Only the
+    # first is an observation.
+    #
+    observed = [
+        line
+        for line in output.splitlines()
+        if line.startswith("FUNDING OBSERVATION:")
+        and "unavailable" not in line
+    ]
+
+    if observed:
+        if "FUNDING SCAN:" in output:
+            raise h.TestFailure(
+                "the engine both observed and scanned for funding:\n"
+                f"{output}"
+            )
+
+        return "observed", 0
+
+    return "scan", scan_blocks(output, chain)
 
 
 def main():
@@ -148,7 +184,7 @@ def main():
         role="bob",
     )
 
-    bob_blake_scan = scan_blocks(
+    kind, bob_blake_scan = discovery_work(
         (proc.stdout or "")
         + "\n"
         + (proc.stderr or ""),
@@ -156,10 +192,10 @@ def main():
     )
 
     h.require(
-        bob_blake_scan <= 5,
+        kind == "observed",
         (
-            "Bob's BLAKE funding recovery scanned "
-            f"{bob_blake_scan} blocks; expected <= 5"
+            "Bob's BLAKE funding recovery used a block scan "
+            f"({bob_blake_scan} blocks) with a watch-only wallet available"
         ),
     )
 
@@ -170,7 +206,8 @@ def main():
     )
 
     h.ok(
-        f"Bob discovered BLAKE funding with bounded scan ({bob_blake_scan} blocks)"
+        "Bob observed BLAKE funding from the watch-only wallet with no "
+        "block scan"
     )
 
     # ---------------------------------------------------------
@@ -185,19 +222,81 @@ def main():
         role="bob",
     )
 
-    proc = h.swap_cmd(
-        "sync-funding",
-        swap_id,
-        "--role",
-        "alice",
-        role="alice",
-    )
+    #
+    # Force the fallback for this half without depending on Bitcoin Core's
+    # wallet-name validation rules.  A temporary bitcoin-cli wrapper rejects
+    # only operations involving this test's watch wallet and forwards every
+    # other RPC unchanged to the real node.
+    #
+    with tempfile.TemporaryDirectory(
+        prefix="blake-bounded-scan-",
+    ) as temporary:
+        wrapper = Path(temporary) / "bitcoin-cli"
 
-    alice_btc_scan = scan_blocks(
+        wrapper.write_text(
+            f"""#!{sys.executable}
+import os
+import sys
+
+REAL_CLI = {str(h.BTC_CLI)!r}
+SPECIAL = "bounded-scan-watch"
+WATCH_COMMANDS = {{
+    "loadwallet",
+    "createwallet",
+    "importdescriptors",
+    "listunspent",
+    "gettransaction",
+}}
+
+args = sys.argv[1:]
+
+uses_special_wallet = (
+    SPECIAL in args
+    or ("-rpcwallet=" + SPECIAL) in args
+)
+
+if uses_special_wallet and any(
+    arg in WATCH_COMMANDS
+    for arg in args
+):
+    print(
+        "forced watch-wallet failure for bounded-scan test",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+os.execv(
+    REAL_CLI,
+    [REAL_CLI, *args],
+)
+""",
+            encoding="utf-8",
+        )
+
+        wrapper.chmod(0o755)
+
+        proc = h.swap_cmd(
+            "sync-funding",
+            swap_id,
+            "--role",
+            "alice",
+            role="alice",
+            extra_env={
+                "BLAKE_SWAP_BTC_WATCH_WALLET": "bounded-scan-watch",
+                "BLAKE_SWAP_BTC_CLI": str(wrapper),
+            },
+        )
+
+    kind, alice_btc_scan = discovery_work(
         (proc.stdout or "")
         + "\n"
         + (proc.stderr or ""),
         "BTC",
+    )
+
+    h.require(
+        kind == "scan",
+        "Alice's Bitcoin recovery did not fall back to the bounded scan",
     )
 
     h.require(
@@ -215,7 +314,8 @@ def main():
     )
 
     h.ok(
-        f"Alice discovered BTC funding with bounded scan ({alice_btc_scan} blocks)"
+        "Alice discovered BTC funding with the bounded scan fallback "
+        f"({alice_btc_scan} blocks)"
     )
 
     h.banner(

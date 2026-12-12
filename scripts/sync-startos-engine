@@ -10,16 +10,19 @@ SRC_FILES=(
     swap_timeout_policy.py
     swap_wire.py
     fee_policy.py
-    install_reconcile.py
+    nip44.py
+    publication_journal.py
 )
 
 TOP_FILES=(
     requirements.txt
+    pyproject.toml
 )
 
 SCRIPT_FILES=(
     blake
     blake-swap
+    mainnet-preflight
 )
 
 printf '%s\n' "Syncing canonical BLAKE Swap engine"

@@ -174,6 +174,12 @@ except Exception as exc:
         // Production integrations never synthesize confirmations.
         BLAKE_SWAP_AUTO_MINE: '0',
         BLAKE_SWAP_BLAKE_NETWORK: 'main',
+        // The engine refuses mainnet commands unless each allowlist is
+        // opted in. These match the actions this package already runs.
+        BLAKE_SWAP_MAINNET_DISCOVERY: '1',
+        BLAKE_SWAP_MAINNET_PUBLICATION: '1',
+        BLAKE_SWAP_MAINNET_NEGOTIATION: '1',
+        BLAKE_SWAP_MAINNET_BLAKE_FOR_BTC: '1',
 
         // BLAKE uses StartOS's dynamic internal bridge + dependency
         // cookie. BTC credentials remain solely in /data/config.
@@ -359,13 +365,13 @@ except Exception as exc:
             if (covered <= 0) {
               return {
                 result: 'failure',
-                message: `${chain} has published nothing yet (start ${status.start}, published to ${status.published_to})`,
+                message: `${chain} has published nothing yet (start ${String(status.start)}, published to ${String(status.published_to)})`,
               }
             }
 
             return {
               result: 'success',
-              message: `${chain} published ${covered} filters up to ${status.published_to}`,
+              message: `${chain} published ${covered} filters up to ${String(status.published_to)}`,
             }
           },
         },

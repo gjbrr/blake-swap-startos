@@ -36,6 +36,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY upstream-project/src/*.py ./src/
 COPY upstream-project/scripts/blake ./scripts/blake
 COPY upstream-project/scripts/blake-swap ./scripts/blake-swap
+COPY upstream-project/scripts/mainnet-preflight ./scripts/mainnet-preflight
 COPY adapters ./adapters
 
 COPY --from=nostrino /out/nostrino-bridge /usr/local/bin/nostrino-bridge
@@ -44,6 +45,7 @@ COPY --from=nostrino /out/nostrino-filtercache /usr/local/bin/nostrino-filtercac
 RUN chmod +x \
         ./scripts/blake \
         ./scripts/blake-swap \
+        ./scripts/mainnet-preflight \
         ./adapters/blake-rpc-cli \
         ./adapters/btc-rpc-cli \
     && mkdir -p /data

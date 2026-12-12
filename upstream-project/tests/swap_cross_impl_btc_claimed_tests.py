@@ -52,7 +52,7 @@ def main():
     p = h.swap_cmd(
         "new",
         "--blake",
-        "10",
+        "0.001",
         "--sats",
         "25000",
         role="alice",
@@ -170,8 +170,7 @@ def main():
         alice["btc_claim_blockhash"],
     ]
 
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(SRC)
+    env = h.tool_env()
 
     result = subprocess.run(
         cmd,
