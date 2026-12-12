@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from decimal import Decimal
 import os
 import re
 import subprocess
@@ -29,16 +30,20 @@ import tempfile
 import time
 from pathlib import Path
 
-HOME = Path.home()
+#
+# This module is also imported as a library by other suites. Make sure
+# its sibling helper module is importable regardless of the caller's
+# working directory or how the suite was invoked.
+#
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-PROJECT_DIR = Path(__file__).resolve().parent.parent
+import node_config  # noqa: E402
 
-SWAP_V2 = Path(
-    os.environ.get(
-        "SWAP_V2",
-        PROJECT_DIR / "src" / "swap_v2.py",
-    )
-)
+HOME = node_config.HOME
+
+PROJECT_DIR = node_config.PROJECT_DIR
+
+SWAP_V2 = node_config.SWAP_V2
 
 TEST_ROOT = Path(
     tempfile.mkdtemp(
@@ -59,43 +64,43 @@ BOB_DIR = BOB_BASE
 MESSAGE_DIR = TEST_ROOT / "messages"
 
 
-# The local rig's description wins; the historical /home/gary paths remain the
-# fallback for the environment this harness was originally written on.
-RIG_FILE = Path(
-    os.environ.get(
-        "BLAKE_SWAP_RIG_FILE",
-        Path.home() / ".blake-swap-test" / "rig-env.json",
-    )
-)
+#
+# Chain node configuration.
+#
+# Resolved by tests/node_config.py: environment first, then conventional
+# locations. The harness re-exports these names so dependent suites can
+# keep using h.BTC_CLI and friends. See tests/README.md.
+#
+# The BLAKE CLI is deliberately NOT resolved through PATH, because a
+# generic `bitcoin-cli` on PATH is almost certainly Bitcoin Core.
+#
+# Every resolved value is injected into each engine subprocess (see
+# `run`), so the harness and the engine always talk to the same nodes.
+#
+BTC_RPC_ARGS = node_config.BTC_RPC_ARGS
+BLAKE_RPC_ARGS = node_config.BLAKE_RPC_ARGS
 
-RIG = {}
+BTC_CLI = node_config.BTC_CLI
+BLAKE_CLI = node_config.BLAKE_CLI
+BTC_DATADIR = node_config.BTC_DATADIR
+BLAKE_DATADIR = node_config.BLAKE_DATADIR
 
-if RIG_FILE.is_file():
-    try:
-        RIG = json.loads(RIG_FILE.read_text())
-    except Exception:
-        RIG = {}
+SKIP_EXIT_CODE = node_config.SKIP_EXIT_CODE
 
-BTC_CLI = Path(os.environ.get(
-    "BLAKE_SWAP_BTC_CLI",
-    RIG.get("btc_cli", "/home/gary/bitcoin-core/build/bin/bitcoin-cli"),
-))
-BTC_DATADIR = Path(os.environ.get(
-    "BLAKE_SWAP_BTC_DATADIR",
-    RIG.get("btc_datadir", "/home/gary/bitcoin-swap-regtest"),
-))
-
-BLAKE_CLI = Path(os.environ.get(
-    "BLAKE_SWAP_BLAKE_CLI",
-    RIG.get("blake_cli", "/home/gary/bitcoin-blake-rc2/build-rc2/bin/bitcoin-cli"),
-))
-BLAKE_DATADIR = Path(os.environ.get(
-    "BLAKE_SWAP_BLAKE_DATADIR",
-    RIG.get("blake_datadir", "/home/gary/blake-swap-regtest"),
-))
+# Re-exported helpers.
+skip = node_config.skip
+node_env = node_config.node_env
+node_config_summary = node_config.node_config_summary
+node_config_problems = node_config.node_config_problems
 
 ALICE_WALLET = "alice"
 BOB_WALLET = "bob"
+#
+# The wallet `scripts/test-nodes` mines its initial maturity run into.
+# On a fresh chain it is the only source of coins, so the BLAKE capital
+# pool is bootstrapped from it once.
+#
+RIG_WALLET = "rig"
 
 ALICE_PARTICIPANT_KEY = ALICE_BASE / "test-participant.key"
 BOB_PARTICIPANT_KEY = BOB_BASE / "test-participant.key"
@@ -167,15 +172,18 @@ def run(cmd, *, env=None, expect_ok=True, echo=False) -> subprocess.CompletedPro
     ):
         merged.pop(key, None)
 
-    merged["BLAKE_SWAP_TRANSPORT"] = "file"
+    #
+    # Point every subprocess — engine or chain CLI — at exactly the same
+    # nodes this harness resolved for itself. Without this, the harness
+    # and the engine could silently use different nodes whenever the
+    # host layout differs from the engine's built-in defaults.
+    #
+    # setdefault, so an explicit `env` still wins.
+    #
+    for variable, value in node_env().items():
+        merged.setdefault(variable, value)
 
-    # Keep the engine pointed at the same two nodes the harness drives.
-    merged.setdefault("BLAKE_SWAP_BTC_CLI", str(BTC_CLI))
-    merged.setdefault("BLAKE_SWAP_BTC_DATADIR", str(BTC_DATADIR))
-    merged.setdefault("BLAKE_SWAP_BLAKE_CLI", str(BLAKE_CLI))
-    merged.setdefault("BLAKE_SWAP_BLAKE_DATADIR", str(BLAKE_DATADIR))
-    # This harness is a regtest test; the fork is not scheduled there.
-    merged.setdefault("BLAKE_SWAP_REGTEST", "1")
+    merged["BLAKE_SWAP_TRANSPORT"] = "file"
 
     if env:
         merged.update(env)
@@ -268,6 +276,10 @@ def swap_cmd(
     # operator's configured public Nostr relays.
     env["BLAKE_SWAP_NOSTR_RELAYS"] = "ws://127.0.0.1:1"
 
+    # Test-only CLI surfaces such as `advance` must never be exposed
+    # in normal production execution.
+    env["BLAKE_SWAP_TEST_MODE"] = "1"
+
     env["BLAKE_SWAP_MESSAGE_DIR"] = str(
         MESSAGE_DIR
     )
@@ -312,14 +324,35 @@ def swap_cmd(
     )
 
 
+def chain_rpc_arg(value):
+    """
+    Render one CLI argument the way the engine does.
+
+    bitcoin-cli requires JSON-style lowercase booleans; str(True) sends
+    "True", which the node rejects with "Error parsing JSON".
+    """
+    if value is True:
+        return "true"
+
+    if value is False:
+        return "false"
+
+    return str(value)
+
+
 def btc_cli(*args, wallet=None):
-    cmd = [
-        BTC_CLI,
-        f"-datadir={BTC_DATADIR}",
-    ]
+    #
+    # Mirrors the engine's btc_cli: no hardcoded -regtest, so remote or
+    # alternate-chain targets are reachable by putting the required
+    # arguments in BLAKE_SWAP_BTC_RPC_ARGS.
+    #
+    cmd = [str(BTC_CLI)]
+    cmd.extend(BTC_RPC_ARGS)
+    if BTC_DATADIR is not None:
+        cmd.append(f"-datadir={BTC_DATADIR}")
     if wallet:
         cmd.append(f"-rpcwallet={wallet}")
-    cmd.extend(str(x) for x in args)
+    cmd.extend(chain_rpc_arg(x) for x in args)
     p = run(cmd)
     out = p.stdout.strip()
     try:
@@ -329,20 +362,550 @@ def btc_cli(*args, wallet=None):
 
 
 def blake_cli(*args, wallet=None):
-    cmd = [
-        BLAKE_CLI,
-        "-regtest",
-        f"-datadir={BLAKE_DATADIR}",
-    ]
+    #
+    # These suites run against the regtest rig, so -regtest is always
+    # passed. The engine appends it only when BLAKE_SWAP_BLAKE_NETWORK
+    # is regtest, which is the default, and refuses a network flag
+    # inside BLAKE_SWAP_BLAKE_RPC_ARGS.
+    #
+    cmd = [str(BLAKE_CLI), "-regtest"]
+    cmd.extend(BLAKE_RPC_ARGS)
+    if BLAKE_DATADIR is not None:
+        cmd.append(f"-datadir={BLAKE_DATADIR}")
     if wallet:
         cmd.append(f"-rpcwallet={wallet}")
-    cmd.extend(str(x) for x in args)
+    cmd.extend(chain_rpc_arg(x) for x in args)
     p = run(cmd)
     out = p.stdout.strip()
     try:
         return json.loads(out)
     except json.JSONDecodeError:
         return out
+
+
+def _chain_endpoint(chain):
+    """
+    The CLI, datadir, extra RPC arguments and callable for one chain.
+    """
+    if chain == "btc":
+        return BTC_CLI, BTC_DATADIR, BTC_RPC_ARGS, btc_cli
+
+    if chain == "blake":
+        return BLAKE_CLI, BLAKE_DATADIR, BLAKE_RPC_ARGS, blake_cli
+
+    raise ValueError(f"unknown chain: {chain}")
+
+
+def _running_node_argv(datadir):
+    """
+    The argv a locally started daemon is running with, read from /proc.
+
+    Returning the *running* argv is the point: a restart that copies the
+    rig's own configuration cannot drift as node versions add or remove
+    flags, and cannot hardcode a flag the installed binary rejects.
+    """
+    datadir_arg = f"-datadir={datadir}"
+
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+
+        try:
+            raw = (proc / "cmdline").read_bytes()
+        except (OSError, PermissionError):
+            continue
+
+        argv = [
+            part
+            for part in raw.replace(b"\x00", b" ").decode(
+                "utf-8",
+                errors="replace",
+            ).split(" ")
+            if part
+        ]
+
+        if argv and "bitcoind" in argv[0] and datadir_arg in argv:
+            return argv
+
+    return None
+
+
+def restart_local_node_without_mempool(chain):
+    """
+    Restart a locally started regtest daemon with mempool persistence off.
+
+    This reproduces the production recovery condition the settlement
+    suites care about: durable swap state survives, but the node forgets
+    its pending transaction and starts with no wallets loaded.
+
+    The restart reuses the argv the daemon is running with rather than a
+    hardcoded copy. A hardcoded copy is how this broke once: it named
+    `-blake2b_headline=`, which a node predating the BLAKE2b hardfork
+    rejects on argv, so the daemon never came back and every later suite
+    in the run lost its BLAKE node.
+
+    Remote and custom-RPC targets cannot be restarted by this black-box
+    harness, so they skip.
+    """
+    cli, datadir, rpc_args, call = _chain_endpoint(chain)
+    label = "Bitcoin" if chain == "btc" else "BLAKE"
+
+    if datadir is None:
+        skip(f"{label} restart test needs a local {label} datadir")
+
+    if rpc_args:
+        skip(
+            f"{label} restart test does not restart "
+            "remote/custom-RPC nodes"
+        )
+
+    bitcoind = Path(str(cli)).parent / "bitcoind"
+
+    if not bitcoind.exists():
+        skip(
+            f"{label} bitcoind executable not found next to bitcoin-cli",
+            details=[f"expected: {bitcoind}"],
+        )
+
+    running = _running_node_argv(datadir)
+
+    if running is None:
+        skip(
+            f"{label} restart test needs a locally started daemon",
+            details=[f"no bitcoind process holds {datadir}"],
+        )
+
+    #
+    # Rebuild from the live argv: same binary, same datadir, same chain
+    # flags, but daemonized and with an empty mempool. The running
+    # process carries no `-daemon`, and may already have
+    # `-persistmempool`, so both are normalised rather than appended
+    # blindly.
+    #
+    restart = [
+        part
+        for part in running
+        if not part.startswith("-persistmempool") and part != "-daemon"
+    ]
+
+    restart.extend(["-persistmempool=0", "-daemon"])
+
+    call("stop")
+
+    deadline = time.time() + 20
+
+    while time.time() < deadline:
+        if _running_node_argv(datadir) is None:
+            break
+
+        time.sleep(0.2)
+    else:
+        raise TestFailure(
+            f"{label} daemon still holds the test datadir after stop"
+        )
+
+    run(restart)
+
+    deadline = time.time() + 20
+
+    while time.time() < deadline:
+        try:
+            call("getblockcount")
+            return
+        except Exception:
+            time.sleep(0.2)
+
+    raise TestFailure(f"{label} daemon did not restart")
+
+
+def tool_env():
+    """
+    Environment for the independent-implementation tools in tools/.
+
+    Those tools are separate programs that address the FILE transport
+    themselves, so they must be told the same message directory the
+    engine under test is using. The runner deliberately exports no
+    message directory, so simply inheriting the environment is not
+    enough: the tool would write into the default state tree and the
+    engine would never see the message.
+    """
+    env = os.environ.copy()
+    env["BLAKE_SWAP_TRANSPORT"] = "file"
+    env["BLAKE_SWAP_MESSAGE_DIR"] = str(MESSAGE_DIR)
+    env["PYTHONPATH"] = os.pathsep.join([
+        str(PROJECT_DIR / "src"),
+        str(PROJECT_DIR / "tests"),
+    ])
+
+    #
+    # The tools address the chain themselves when they verify a
+    # settlement, so they need the same nodes the harness resolved.
+    # Without this they would fall back to the engine's built-in
+    # author-host defaults and fail on any other machine.
+    #
+    for variable, value in node_env().items():
+        env.setdefault(variable, value)
+
+    return env
+
+
+def ensure_wallet(cli, label: str, wallet: str) -> None:
+    """
+    Ensure `wallet` exists and is loaded on one chain.
+
+    The suites need two distinct signing wallets per chain (alice and
+    bob). Creating them here means a fresh regtest node is enough to run
+    the integration suites; no manual wallet setup is required.
+    """
+    loaded = cli("listwallets")
+
+    if isinstance(loaded, list) and wallet in loaded:
+        return
+
+    listing = cli("listwalletdir")
+    names = []
+
+    if isinstance(listing, dict):
+        names = [
+            entry.get("name")
+            for entry in listing.get("wallets", [])
+            if isinstance(entry, dict)
+        ]
+
+    if wallet in names:
+        cli("loadwallet", wallet)
+        return
+
+    cli("createwallet", wallet)
+
+
+def trusted_balance(cli, wallet: str) -> float:
+    """
+    Trusted (mature, spendable) balance of one wallet, in coins.
+
+    This has to be the same quantity the engine reads before it funds an
+    HTLC: `getbalances.mine.trusted`. The engine refuses to fund from
+    untrusted balance, and coinbase outputs need 100 confirmations before
+    they mature, so the bootstrap below mines a maturity run rather than a
+    few blocks.
+
+    An earlier version fell back to `getwalletinfo.balance` when
+    `getbalances` failed. That field includes immature and unconfirmed
+    coins, so a pool that the engine would refuse could still satisfy the
+    guard here, and the failure surfaced later as "insufficient trusted
+    BLAKE balance" inside a swap — a setup flake wearing a protocol
+    defect's clothes. A failed read is now retried and then reported as
+    zero, which makes the reserve top-up run instead of the guard lying.
+    """
+    detail = "no attempt was made"
+
+    for attempt in range(5):
+        try:
+            info = cli("getbalances", wallet=wallet)
+
+            if isinstance(info, dict):
+                return float(
+                    info.get("mine", {}).get("trusted", 0.0)
+                )
+
+            detail = f"getbalances returned {type(info).__name__}"
+        except Exception as e:  # a busy wallet, or a transient RPC error
+            detail = str(e)
+
+        if attempt < 4:
+            time.sleep(0.5)
+
+    print(
+        f"  WARNING: trusted balance of {wallet} is unreadable: "
+        f"{detail}"
+    )
+
+    return 0.0
+
+
+def wait_for_trusted_balance(
+    cli,
+    wallet: str,
+    minimum: float,
+    *,
+    attempts: int = 20,
+    delay: float = 0.5,
+) -> float:
+    """
+    Poll a wallet's trusted balance until it reaches `minimum`.
+
+    A transaction that was just mined is not always reflected in the
+    trusted figure on the first read, and one such read would make a
+    funded pool look starved. Polling keeps the wait in the bootstrap,
+    where it belongs, instead of in whichever test noticed the shortfall.
+    """
+    balance = trusted_balance(cli, wallet)
+
+    for _ in range(attempts):
+        if balance >= minimum:
+            return balance
+
+        time.sleep(delay)
+        balance = trusted_balance(cli, wallet)
+
+    return balance
+
+
+def ensure_bitcoin_wallet_funds(
+    minimum: float = 10.0,
+) -> None:
+    """
+    Bootstrap the Bitcoin regtest wallets.
+
+    Bitcoin regtest still provides fresh mining rewards, so ordinary
+    coinbase bootstrap is appropriate here. Bob is the protocol BTC
+    funder, but keeping both wallets funded is inexpensive and useful to
+    tests that exercise wallet surfaces directly.
+    """
+    alice_balance = trusted_balance(
+        btc_cli,
+        ALICE_WALLET,
+    )
+
+    bob_balance = trusted_balance(
+        btc_cli,
+        BOB_WALLET,
+    )
+
+    if alice_balance < minimum:
+        addr = btc_cli(
+            "getnewaddress",
+            "",
+            "bech32",
+            wallet=ALICE_WALLET,
+        )
+
+        btc_cli(
+            "generatetoaddress",
+            101,
+            addr,
+        )
+
+        alice_balance = wait_for_trusted_balance(
+            btc_cli,
+            ALICE_WALLET,
+            minimum,
+        )
+
+    if bob_balance < minimum:
+        shortfall = (
+            minimum
+            - bob_balance
+        )
+
+        bob_addr = btc_cli(
+            "getnewaddress",
+            "",
+            "bech32",
+            wallet=BOB_WALLET,
+        )
+
+        btc_cli(
+            "sendtoaddress",
+            bob_addr,
+            f"{shortfall:.8f}",
+            wallet=ALICE_WALLET,
+        )
+
+        addr = btc_cli(
+            "getnewaddress",
+            "",
+            "bech32",
+            wallet=ALICE_WALLET,
+        )
+
+        btc_cli(
+            "generatetoaddress",
+            1,
+            addr,
+        )
+
+    alice_balance = wait_for_trusted_balance(
+        btc_cli,
+        ALICE_WALLET,
+        minimum,
+    )
+
+    bob_balance = wait_for_trusted_balance(
+        btc_cli,
+        BOB_WALLET,
+        minimum,
+    )
+
+    require(
+        alice_balance >= minimum,
+        (
+            "Bitcoin Alice bootstrap failed: "
+            f"{alice_balance:.8f}"
+        ),
+    )
+
+    require(
+        bob_balance >= minimum,
+        (
+            "Bitcoin Bob bootstrap failed: "
+            f"{bob_balance:.8f}"
+        ),
+    )
+
+
+def ensure_blake_alice_reserve(
+    minimum: float = 0.05,
+) -> None:
+    """
+    Maintain the finite BLAKE regtest capital pool.
+
+    Protocol Alice is always the BLAKE funder, and the BLAKE chain's
+    issuance is exhaustible, so coins are recycled rather than minted:
+    Bob's accumulated balance is swept back to Alice when her reserve
+    drops below `minimum`.
+
+    A fresh rig has no pool yet. `scripts/test-nodes` mines its initial
+    maturity run into a `rig` wallet, so on a new chain that wallet is
+    the only source of coins; it is swept once to create the pool.
+    Without that step the first suite of a fresh rig fails with an
+    empty-pool error that looks like a swap defect rather than a
+    bootstrap gap.
+    """
+    alice_balance = trusted_balance(
+        blake_cli,
+        ALICE_WALLET,
+    )
+
+    if alice_balance >= minimum:
+        return
+
+    bob_balance = trusted_balance(
+        blake_cli,
+        BOB_WALLET,
+    )
+
+    print(
+        "  BLAKE reserve low: "
+        f"alice={alice_balance:.8f} "
+        f"bob={bob_balance:.8f}"
+    )
+
+    mine_addr = blake_cli(
+        "getnewaddress",
+        "",
+        "bech32",
+        wallet=ALICE_WALLET,
+    )
+
+    if bob_balance > 0:
+        txid = blake_cli(
+            "sendall",
+            json.dumps(
+                [mine_addr]
+            ),
+            wallet=BOB_WALLET,
+        )
+
+        #
+        # Mining still confirms transactions even where fresh BLAKE
+        # issuance is exhausted.
+        #
+        blake_cli(
+            "generatetoaddress",
+            1,
+            mine_addr,
+        )
+
+        print(
+            "  BLAKE recycled Bob -> Alice:",
+            txid,
+        )
+
+    if trusted_balance(blake_cli, ALICE_WALLET) < minimum:
+        rig_balance = trusted_balance(
+            blake_cli,
+            RIG_WALLET,
+        )
+
+        listed = blake_cli("listwallets")
+
+        if rig_balance > 0 and isinstance(listed, list) and RIG_WALLET in listed:
+            txid = blake_cli(
+                "sendall",
+                json.dumps(
+                    [mine_addr]
+                ),
+                wallet=RIG_WALLET,
+            )
+
+            blake_cli(
+                "generatetoaddress",
+                1,
+                mine_addr,
+            )
+
+            print(
+                "  BLAKE bootstrapped the pool from the rig wallet:",
+                txid,
+            )
+
+    alice_balance = wait_for_trusted_balance(
+        blake_cli,
+        ALICE_WALLET,
+        minimum,
+    )
+
+    bob_balance = trusted_balance(
+        blake_cli,
+        BOB_WALLET,
+    )
+
+    require(
+        alice_balance >= minimum,
+        (
+            "finite BLAKE test pool cannot restore "
+            f"Alice reserve: alice={alice_balance:.8f}, "
+            f"bob={bob_balance:.8f}, "
+            f"required={minimum:.8f}"
+        ),
+    )
+
+    print(
+        f"  BLAKE: alice={alice_balance:.8f} "
+        f"bob={bob_balance:.8f}"
+    )
+
+
+def ensure_test_wallets() -> None:
+    for wallet in (
+        ALICE_WALLET,
+        BOB_WALLET,
+    ):
+        ensure_wallet(
+            btc_cli,
+            "Bitcoin",
+            wallet,
+        )
+
+        ensure_wallet(
+            blake_cli,
+            "BLAKE",
+            wallet,
+        )
+
+    #
+    # Chain economics are deliberately asymmetric:
+    #
+    #   Alice funds BLAKE.
+    #   Bob funds Bitcoin.
+    #
+    # Bitcoin regtest can bootstrap fresh funds by mining. The BLAKE
+    # test chain now has a finite existing capital pool, so BLAKE is
+    # recycled from Bob back to Alice when needed.
+    #
+    ensure_bitcoin_wallet_funds()
+    ensure_blake_alice_reserve()
 
 
 def mine_btc(blocks: int) -> None:
@@ -372,7 +935,7 @@ def parse_swap_id(output: str) -> str:
     return m.group(1).lower()
 
 
-def make_fresh_swap(*, blake=0.1, sats=25_000) -> str:
+def make_fresh_swap(*, blake=0.001, sats=25_000) -> str:
     #
     # All negotiable test swaps use the same mandatory v1.5
     # timeout-policy path as production.  Absolute BTC and BLAKE
@@ -487,7 +1050,7 @@ def test_timeout_refresh() -> None:
 
     original_secret = before["secret_hex"]
     original_hash = before["secret_hash"]
-    original_blake = before["blake_amount"]
+    original_blake = before["blake_amount_base_units"]
     original_sats = before["btc_sats"]
 
     swap_cmd(
@@ -517,7 +1080,7 @@ def test_timeout_refresh() -> None:
     )
 
     require(
-        after["blake_amount"] == original_blake,
+        after["blake_amount_base_units"] == original_blake,
         "timeout refresh changed BLAKE amount",
     )
 
@@ -598,9 +1161,7 @@ def test_timeout_refresh() -> None:
                 "swap_id": swap_id,
                 "chain": "blake",
                 "address": "test-only",
-                "amount": str(
-                    second["blake_amount"]
-                ),
+                "amount": blake_amount_wire(second),
                 "secret_hash":
                     second["secret_hash"],
             },
@@ -828,6 +1389,173 @@ def test_happy() -> None:
     ok("Alice claims BTC")
 
     swap_cmd("publish-btc-claimed", swap_id, role="alice")
+
+    # S is learned from the Bitcoin witness only. A settlement
+    # announcement that tries to transport secret_hex must be rejected
+    # before durable state advances or Bob learns the secret.
+    claim_msg = message_file(
+        swap_id,
+        "btc-claimed",
+    )
+
+    original = mutate_message(
+        claim_msg,
+        lambda d: d.__setitem__(
+            "secret_hex",
+            "00" * 32,
+        ),
+    )
+
+    try:
+        proc = swap_cmd(
+            "receive-btc-claimed",
+            swap_id,
+            role="bob",
+            expect_ok=False,
+        )
+
+        expect_failure(
+            "BTC claim secret injection",
+            proc,
+            "secret_hex",
+        )
+
+        assert_state(
+            swap_id,
+            "bob",
+            "BTC_FUNDED",
+        )
+
+        rejected = load_state(
+            swap_id,
+            "bob",
+        )
+
+        require(
+            rejected.get("revealed_secret_hex") is None,
+            "rejected BTC claim transport leaked S into Bob state",
+        )
+
+        require(
+            rejected.get("btc_claim_txid") is None,
+            "rejected BTC claim transport persisted claim txid",
+        )
+
+    finally:
+        restore_message(
+            claim_msg,
+            original,
+        )
+
+    ok("BTC claim secret_hex injection rejected")
+
+    # A settlement announcement must remain bound to this swap's
+    # negotiated hashlock. A different secret_hash must be rejected
+    # before any settlement identity or durable state is accepted.
+    original = mutate_message(
+        claim_msg,
+        lambda d: d.__setitem__(
+            "secret_hash",
+            "11" * 32,
+        ),
+    )
+
+    try:
+        proc = swap_cmd(
+            "receive-btc-claimed",
+            swap_id,
+            role="bob",
+            expect_ok=False,
+        )
+
+        expect_failure(
+            "BTC claim hashlock mismatch",
+            proc,
+            "secret_hash mismatch",
+        )
+
+        assert_state(
+            swap_id,
+            "bob",
+            "BTC_FUNDED",
+        )
+
+        rejected = load_state(
+            swap_id,
+            "bob",
+        )
+
+        require(
+            rejected.get("btc_claim_txid") is None,
+            "wrong-hash BTC claim persisted claim txid",
+        )
+
+        require(
+            rejected.get("revealed_secret_hex") is None,
+            "wrong-hash BTC claim changed Bob's secret knowledge",
+        )
+
+    finally:
+        restore_message(
+            claim_msg,
+            original,
+        )
+
+    ok("BTC claim secret_hash mismatch rejected")
+
+    # Settlement announcements are also bound to the exact public swap
+    # identifier. A message for another swap must not be imported here.
+    original = mutate_message(
+        claim_msg,
+        lambda d: d.__setitem__(
+            "swap_id",
+            "deadbeefcafe",
+        ),
+    )
+
+    try:
+        proc = swap_cmd(
+            "receive-btc-claimed",
+            swap_id,
+            role="bob",
+            expect_ok=False,
+        )
+
+        expect_failure(
+            "BTC claim swap_id mismatch",
+            proc,
+            "swap_id",
+        )
+
+        assert_state(
+            swap_id,
+            "bob",
+            "BTC_FUNDED",
+        )
+
+        rejected = load_state(
+            swap_id,
+            "bob",
+        )
+
+        require(
+            rejected.get("btc_claim_txid") is None,
+            "wrong-swap BTC claim persisted claim txid",
+        )
+
+        require(
+            rejected.get("revealed_secret_hex") is None,
+            "wrong-swap BTC claim changed Bob's secret knowledge",
+        )
+
+    finally:
+        restore_message(
+            claim_msg,
+            original,
+        )
+
+    ok("BTC claim swap_id mismatch rejected")
+
     swap_cmd("receive-btc-claimed", swap_id, role="bob")
     assert_state(swap_id, "bob", "BTC_CLAIMED")
     ok("Bob independently imports BTC claim")
@@ -836,6 +1564,60 @@ def test_happy() -> None:
     swap_cmd("receive-btc-claimed", swap_id, role="bob")
     assert_state(swap_id, "bob", "BTC_CLAIMED")
     ok("duplicate BTC claim receive")
+
+    # A later authenticated message for the same settlement type must
+    # not be allowed to replace the already-recorded claim identity.
+    claim_msg = message_file(
+        swap_id,
+        "btc-claimed",
+    )
+
+    original = mutate_message(
+        claim_msg,
+        lambda d: d.__setitem__(
+            "btc_claim_txid",
+            "cd" * 32,
+        ),
+    )
+
+    try:
+        proc = swap_cmd(
+            "receive-btc-claimed",
+            swap_id,
+            role="bob",
+            expect_ok=False,
+        )
+
+        expect_failure(
+            "conflicting BTC claim replay",
+            proc,
+            "conflicting BTC claim",
+        )
+
+        assert_state(
+            swap_id,
+            "bob",
+            "BTC_CLAIMED",
+        )
+
+        after_conflict = load_state(
+            swap_id,
+            "bob",
+        )
+
+        require(
+            after_conflict.get("btc_claim_txid")
+            != "cd" * 32,
+            "conflicting BTC claim replay replaced durable txid",
+        )
+
+    finally:
+        restore_message(
+            claim_msg,
+            original,
+        )
+
+    ok("conflicting BTC claim replay rejected")
 
     before = load_state(swap_id, "bob")
     require(before.get("revealed_secret_hex") is None, "Bob knew S before extraction")
@@ -852,6 +1634,108 @@ def test_happy() -> None:
     ok("Bob claims BLAKE with recovered S")
 
     swap_cmd("publish-blake-claimed", swap_id, role="bob")
+
+    blake_claim_msg = message_file(
+        swap_id,
+        "blake-claimed",
+    )
+
+    # BLAKE settlement announcements must remain bound to this swap's
+    # negotiated hashlock.
+    original = mutate_message(
+        blake_claim_msg,
+        lambda d: d.__setitem__(
+            "secret_hash",
+            "22" * 32,
+        ),
+    )
+
+    try:
+        proc = swap_cmd(
+            "receive-blake-claimed",
+            swap_id,
+            role="alice",
+            expect_ok=False,
+        )
+
+        expect_failure(
+            "BLAKE claim hashlock mismatch",
+            proc,
+            "secret_hash",
+        )
+
+        assert_state(
+            swap_id,
+            "alice",
+            "BTC_CLAIMED",
+        )
+
+        rejected = load_state(
+            swap_id,
+            "alice",
+        )
+
+        require(
+            rejected.get("blake_claim_txid") is None,
+            "wrong-hash BLAKE claim persisted claim txid",
+        )
+
+    finally:
+        restore_message(
+            blake_claim_msg,
+            original,
+        )
+
+    ok("BLAKE claim secret_hash mismatch rejected")
+
+    # The same announcement must also remain bound to the exact
+    # public swap identifier.
+    original = mutate_message(
+        blake_claim_msg,
+        lambda d: d.__setitem__(
+            "swap_id",
+            "feedfacecafe",
+        ),
+    )
+
+    try:
+        proc = swap_cmd(
+            "receive-blake-claimed",
+            swap_id,
+            role="alice",
+            expect_ok=False,
+        )
+
+        expect_failure(
+            "BLAKE claim swap_id mismatch",
+            proc,
+            "swap_id",
+        )
+
+        assert_state(
+            swap_id,
+            "alice",
+            "BTC_CLAIMED",
+        )
+
+        rejected = load_state(
+            swap_id,
+            "alice",
+        )
+
+        require(
+            rejected.get("blake_claim_txid") is None,
+            "wrong-swap BLAKE claim persisted claim txid",
+        )
+
+    finally:
+        restore_message(
+            blake_claim_msg,
+            original,
+        )
+
+    ok("BLAKE claim swap_id mismatch rejected")
+
     swap_cmd("receive-blake-claimed", swap_id, role="alice")
     assert_state(swap_id, "alice", "BLAKE_CLAIMED")
     ok("Alice independently imports BLAKE claim")
@@ -860,6 +1744,60 @@ def test_happy() -> None:
     swap_cmd("receive-blake-claimed", swap_id, role="alice")
     assert_state(swap_id, "alice", "BLAKE_CLAIMED")
     ok("duplicate BLAKE claim receive")
+
+    # A later authenticated message for the same settlement type must
+    # not replace the already-recorded BLAKE claim identity.
+    blake_claim_msg = message_file(
+        swap_id,
+        "blake-claimed",
+    )
+
+    original = mutate_message(
+        blake_claim_msg,
+        lambda d: d.__setitem__(
+            "blake_claim_txid",
+            "ef" * 32,
+        ),
+    )
+
+    try:
+        proc = swap_cmd(
+            "receive-blake-claimed",
+            swap_id,
+            role="alice",
+            expect_ok=False,
+        )
+
+        expect_failure(
+            "conflicting BLAKE claim replay",
+            proc,
+            "conflicting BLAKE claim",
+        )
+
+        assert_state(
+            swap_id,
+            "alice",
+            "BLAKE_CLAIMED",
+        )
+
+        after_conflict = load_state(
+            swap_id,
+            "alice",
+        )
+
+        require(
+            after_conflict.get("blake_claim_txid")
+            != "ef" * 32,
+            "conflicting BLAKE claim replay replaced durable txid",
+        )
+
+    finally:
+        restore_message(
+            blake_claim_msg,
+            original,
+        )
+
+    ok("conflicting BLAKE claim replay rejected")
 
     swap_cmd(
         "complete",
@@ -886,6 +1824,654 @@ def test_happy() -> None:
     print("happy swap:", swap_id)
 
 
+def test_cross_swap_funding_replay() -> None:
+    banner("CROSS-SWAP FUNDING REPLAY")
+
+    #
+    # Create two independently negotiated swaps. A must be announced
+    # before B is created so `new` cannot retire A as an unannounced
+    # superseded placeholder.
+    #
+    swap_a = make_fresh_swap()
+    print("swap A:", swap_a)
+    handshake(swap_a)
+
+    swap_b = make_fresh_swap()
+    print("swap B:", swap_b)
+    handshake(swap_b)
+
+    #
+    # ---------------------------------------------------------------
+    # BLAKE FUNDING
+    # ---------------------------------------------------------------
+    #
+    # Alice genuinely funds swap A's BLAKE HTLC.
+    #
+    swap_cmd(
+        "fund-blake",
+        swap_a,
+        role="alice",
+    )
+
+    assert_state(
+        swap_a,
+        "alice",
+        "BLAKE_FUNDED",
+    )
+
+    swap_cmd(
+        "publish-blake-funded",
+        swap_a,
+        role="alice",
+    )
+
+    source_path = message_file(
+        swap_a,
+        "blake-funded",
+    )
+
+    require(
+        source_path.exists(),
+        "swap A BLAKE funding announcement missing",
+    )
+
+    source_envelope = json.loads(
+        source_path.read_text()
+    )
+
+    replay = json.loads(
+        json.dumps(source_envelope)
+    )
+
+    if (
+        isinstance(replay, dict)
+        and replay.get("_file_transport_version") == 2
+        and isinstance(replay.get("message"), dict)
+    ):
+        payload = replay["message"]
+    else:
+        payload = replay
+
+    b_bob = load_state(
+        swap_b,
+        "bob",
+    )
+
+    #
+    # Keep every public negotiation field valid for B while retaining
+    # A's genuine confirmed funding txid/vout.
+    #
+    payload["swap_id"] = swap_b
+    payload["secret_hash"] = b_bob["secret_hash"]
+
+    if b_bob.get("blake_amount_base_units") is not None:
+        units = int(
+            b_bob["blake_amount_base_units"]
+        )
+        payload["blake_amount"] = format(
+            (
+                Decimal(units)
+                / Decimal(100_000_000)
+            ).normalize(),
+            "f",
+        )
+    else:
+        payload["blake_amount"] = str(
+            b_bob["blake_amount"]
+        )
+
+    payload["blake_timeout"] = int(
+        b_bob["blake_timeout"]
+    )
+
+    destination_path = message_file(
+        swap_b,
+        "blake-funded",
+    )
+
+    original_destination = (
+        destination_path.read_text()
+        if destination_path.exists()
+        else None
+    )
+
+    try:
+        destination_path.write_text(
+            json.dumps(
+                replay,
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n"
+        )
+
+        proc = swap_cmd(
+            "receive-blake-funded",
+            swap_b,
+            role="bob",
+            expect_ok=False,
+        )
+
+        expect_failure(
+            "cross-swap BLAKE funding replay",
+            proc,
+        )
+
+        assert_state(
+            swap_b,
+            "bob",
+            "OFFERED",
+        )
+
+        rejected = load_state(
+            swap_b,
+            "bob",
+        )
+
+        require(
+            rejected.get("blake_funding_txid") is None,
+            "cross-swap BLAKE funding replay persisted funding txid",
+        )
+
+        require(
+            rejected.get("blake_funding_vout") is None,
+            "cross-swap BLAKE funding replay persisted funding vout",
+        )
+
+        require(
+            rejected.get("blake_funding_blockhash") is None,
+            "cross-swap BLAKE funding replay persisted funding blockhash",
+        )
+
+    finally:
+        if original_destination is None:
+            destination_path.unlink(
+                missing_ok=True
+            )
+        else:
+            destination_path.write_text(
+                original_destination
+            )
+
+    ok(
+        "genuine BLAKE funding from another swap rejected by contract binding"
+    )
+
+    #
+    # Let both swaps legitimately import/fund BLAKE so their Bob/Alice
+    # records are at the correct checkpoint for Bitcoin funding.
+    #
+    swap_cmd(
+        "receive-blake-funded",
+        swap_a,
+        role="bob",
+    )
+
+    assert_state(
+        swap_a,
+        "bob",
+        "BLAKE_FUNDED",
+    )
+
+    fund_blake_and_sync(
+        swap_b,
+    )
+
+    #
+    # ---------------------------------------------------------------
+    # BITCOIN FUNDING
+    # ---------------------------------------------------------------
+    #
+    # Bob genuinely funds swap A's Bitcoin HTLC.
+    #
+    swap_cmd(
+        "fund-btc",
+        swap_a,
+        role="bob",
+    )
+
+    assert_state(
+        swap_a,
+        "bob",
+        "BTC_FUNDED",
+    )
+
+    swap_cmd(
+        "publish-btc-funded",
+        swap_a,
+        role="bob",
+    )
+
+    source_path = message_file(
+        swap_a,
+        "btc-funded",
+    )
+
+    require(
+        source_path.exists(),
+        "swap A BTC funding announcement missing",
+    )
+
+    source_envelope = json.loads(
+        source_path.read_text()
+    )
+
+    replay = json.loads(
+        json.dumps(source_envelope)
+    )
+
+    if (
+        isinstance(replay, dict)
+        and replay.get("_file_transport_version") == 2
+        and isinstance(replay.get("message"), dict)
+    ):
+        payload = replay["message"]
+    else:
+        payload = replay
+
+    b_alice = load_state(
+        swap_b,
+        "alice",
+    )
+
+    #
+    # Again preserve B's valid public terms while pointing at A's real
+    # confirmed Bitcoin funding outpoint.
+    #
+    payload["swap_id"] = swap_b
+    payload["secret_hash"] = b_alice["secret_hash"]
+    payload["btc_sats"] = int(
+        b_alice["btc_sats"]
+    )
+    payload["btc_timeout"] = int(
+        b_alice["btc_timeout"]
+    )
+
+    destination_path = message_file(
+        swap_b,
+        "btc-funded",
+    )
+
+    original_destination = (
+        destination_path.read_text()
+        if destination_path.exists()
+        else None
+    )
+
+    try:
+        destination_path.write_text(
+            json.dumps(
+                replay,
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n"
+        )
+
+        proc = swap_cmd(
+            "receive-btc-funded",
+            swap_b,
+            role="alice",
+            expect_ok=False,
+        )
+
+        expect_failure(
+            "cross-swap BTC funding replay",
+            proc,
+        )
+
+        assert_state(
+            swap_b,
+            "alice",
+            "BLAKE_FUNDED",
+        )
+
+        rejected = load_state(
+            swap_b,
+            "alice",
+        )
+
+        require(
+            rejected.get("btc_funding_txid") is None,
+            "cross-swap BTC funding replay persisted funding txid",
+        )
+
+        require(
+            rejected.get("btc_funding_vout") is None,
+            "cross-swap BTC funding replay persisted funding vout",
+        )
+
+        require(
+            rejected.get("btc_funding_blockhash") is None,
+            "cross-swap BTC funding replay persisted funding blockhash",
+        )
+
+    finally:
+        if original_destination is None:
+            destination_path.unlink(
+                missing_ok=True
+            )
+        else:
+            destination_path.write_text(
+                original_destination
+            )
+
+    ok(
+        "genuine BTC funding from another swap rejected by contract binding"
+    )
+
+
+def test_cross_swap_btc_claim_replay() -> None:
+    banner("CROSS-SWAP BTC CLAIM REPLAY")
+
+    swap_a = make_fresh_swap()
+    print("swap A:", swap_a)
+
+    #
+    # Announce/accept A before creating B. `new` deliberately archives
+    # superseded unannounced placeholders, so creating both first would
+    # retire A before this adversarial test could use it.
+    #
+    handshake(swap_a)
+
+    swap_b = make_fresh_swap()
+    print("swap B:", swap_b)
+    handshake(swap_b)
+
+    #
+    # Establish two independently valid swaps through BTC_FUNDED.
+    #
+    for swap_id in (swap_a, swap_b):
+        fund_blake_and_sync(swap_id)
+        fund_btc_and_sync(swap_id)
+
+    assert_state(swap_a, "bob", "BTC_FUNDED")
+    assert_state(swap_b, "bob", "BTC_FUNDED")
+
+    #
+    # Alice legitimately claims swap A's Bitcoin HTLC and publishes
+    # the resulting confirmed settlement announcement.
+    #
+    swap_cmd(
+        "claim-btc",
+        swap_a,
+        role="alice",
+    )
+
+    swap_cmd(
+        "publish-btc-claimed",
+        swap_a,
+        role="alice",
+    )
+
+    source_path = message_file(
+        swap_a,
+        "btc-claimed",
+    )
+
+    require(
+        source_path.exists(),
+        "swap A BTC claim announcement missing",
+    )
+
+    source_envelope = json.loads(
+        source_path.read_text()
+    )
+
+    #
+    # Reframe A's genuine authenticated chain settlement as an
+    # announcement for swap B.  B's public metadata remains internally
+    # consistent, so rejection must come from independent chain proof:
+    # A's claim does not spend B's exact Bitcoin HTLC outpoint.
+    #
+    replay = json.loads(
+        json.dumps(source_envelope)
+    )
+
+    if (
+        isinstance(replay, dict)
+        and replay.get("_file_transport_version") == 2
+        and isinstance(replay.get("message"), dict)
+    ):
+        payload = replay["message"]
+    else:
+        payload = replay
+
+    b_state = load_state(
+        swap_b,
+        "bob",
+    )
+
+    payload["swap_id"] = swap_b
+    payload["secret_hash"] = b_state["secret_hash"]
+
+    destination_path = message_file(
+        swap_b,
+        "btc-claimed",
+    )
+
+    original_destination = (
+        destination_path.read_text()
+        if destination_path.exists()
+        else None
+    )
+
+    try:
+        destination_path.write_text(
+            json.dumps(
+                replay,
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n"
+        )
+
+        proc = swap_cmd(
+            "receive-btc-claimed",
+            swap_b,
+            role="bob",
+            expect_ok=False,
+        )
+
+        expect_failure(
+            "cross-swap BTC claim replay",
+            proc,
+            "does not spend this swap's HTLC",
+        )
+
+        assert_state(
+            swap_b,
+            "bob",
+            "BTC_FUNDED",
+        )
+
+        rejected = load_state(
+            swap_b,
+            "bob",
+        )
+
+        require(
+            rejected.get("btc_claim_txid") is None,
+            "cross-swap BTC claim replay persisted claim txid",
+        )
+
+        require(
+            rejected.get("btc_claim_blockhash") is None,
+            "cross-swap BTC claim replay persisted claim blockhash",
+        )
+
+        require(
+            rejected.get("revealed_secret_hex") is None,
+            "cross-swap BTC claim replay changed Bob's secret knowledge",
+        )
+
+    finally:
+        if original_destination is None:
+            destination_path.unlink(
+                missing_ok=True
+            )
+        else:
+            destination_path.write_text(
+                original_destination
+            )
+
+    ok(
+        "genuine BTC claim from another swap rejected by exact HTLC binding"
+    )
+
+    #
+    # Now advance A legitimately far enough for Bob to claim its BLAKE
+    # HTLC.  Bob learns A's secret only from A's confirmed Bitcoin claim.
+    #
+    swap_cmd(
+        "receive-btc-claimed",
+        swap_a,
+        role="bob",
+    )
+
+    swap_cmd(
+        "extract-secret",
+        swap_a,
+        role="bob",
+    )
+
+    swap_cmd(
+        "claim-blake",
+        swap_a,
+        role="bob",
+    )
+
+    swap_cmd(
+        "publish-blake-claimed",
+        swap_a,
+        role="bob",
+    )
+
+    #
+    # Alice must independently reach BTC_CLAIMED on B before a BLAKE
+    # settlement announcement could legitimately advance her state.
+    #
+    swap_cmd(
+        "claim-btc",
+        swap_b,
+        role="alice",
+    )
+
+    assert_state(
+        swap_b,
+        "alice",
+        "BTC_CLAIMED",
+    )
+
+    source_path = message_file(
+        swap_a,
+        "blake-claimed",
+    )
+
+    require(
+        source_path.exists(),
+        "swap A BLAKE claim announcement missing",
+    )
+
+    source_envelope = json.loads(
+        source_path.read_text()
+    )
+
+    #
+    # Present A's genuine confirmed BLAKE settlement as though it
+    # belonged to B.  Keep B's public swap metadata valid so the
+    # decisive rejection must come from exact on-chain HTLC binding.
+    #
+    replay = json.loads(
+        json.dumps(source_envelope)
+    )
+
+    if (
+        isinstance(replay, dict)
+        and replay.get("_file_transport_version") == 2
+        and isinstance(replay.get("message"), dict)
+    ):
+        payload = replay["message"]
+    else:
+        payload = replay
+
+    b_alice = load_state(
+        swap_b,
+        "alice",
+    )
+
+    payload["swap_id"] = swap_b
+    payload["secret_hash"] = b_alice["secret_hash"]
+
+    destination_path = message_file(
+        swap_b,
+        "blake-claimed",
+    )
+
+    original_destination = (
+        destination_path.read_text()
+        if destination_path.exists()
+        else None
+    )
+
+    try:
+        destination_path.write_text(
+            json.dumps(
+                replay,
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n"
+        )
+
+        proc = swap_cmd(
+            "receive-blake-claimed",
+            swap_b,
+            role="alice",
+            expect_ok=False,
+        )
+
+        expect_failure(
+            "cross-swap BLAKE claim replay",
+            proc,
+            "does not spend this swap's HTLC",
+        )
+
+        assert_state(
+            swap_b,
+            "alice",
+            "BTC_CLAIMED",
+        )
+
+        rejected = load_state(
+            swap_b,
+            "alice",
+        )
+
+        require(
+            rejected.get("blake_claim_txid") is None,
+            "cross-swap BLAKE claim replay persisted claim txid",
+        )
+
+        require(
+            rejected.get("blake_claim_blockhash") is None,
+            "cross-swap BLAKE claim replay persisted claim blockhash",
+        )
+
+    finally:
+        if original_destination is None:
+            destination_path.unlink(
+                missing_ok=True
+            )
+        else:
+            destination_path.write_text(
+                original_destination
+            )
+
+    ok(
+        "genuine BLAKE claim from another swap rejected by exact HTLC binding"
+    )
+
 
 def test_reorg_btc_claim() -> None:
     banner("REORG SAFETY: BTC CLAIM ROLLBACK")
@@ -1000,123 +2586,6 @@ def test_reorg_btc_claim() -> None:
         )
 
     print("reorg swap:", swap_id)
-
-
-
-def test_reorg_btc_claim() -> None:
-    banner("REORG SAFETY: BTC CLAIM ROLLBACK")
-
-    swap_id = make_fresh_swap()
-    print("swap:", swap_id)
-
-    handshake(swap_id)
-    fund_blake_and_sync(swap_id)
-    fund_btc_and_sync(swap_id)
-
-    swap_cmd(
-        "claim-btc",
-        swap_id,
-        role="alice",
-    )
-
-    alice = load_state(
-        swap_id,
-        "alice",
-    )
-
-    claim_blockhash = alice.get(
-        "btc_claim_blockhash"
-    )
-
-    require(
-        bool(claim_blockhash),
-        "Alice has no BTC claim blockhash",
-    )
-
-    swap_cmd(
-        "publish-btc-claimed",
-        swap_id,
-        role="alice",
-    )
-
-    swap_cmd(
-        "receive-btc-claimed",
-        swap_id,
-        role="bob",
-    )
-
-    swap_cmd(
-        "extract-secret",
-        swap_id,
-        role="bob",
-    )
-
-    bob = load_state(
-        swap_id,
-        "bob",
-    )
-
-    require(
-        bob["state"] == "BTC_CLAIMED",
-        "Bob did not reach BTC_CLAIMED",
-    )
-
-    require(
-        bool(bob.get("revealed_secret_hex")),
-        "Bob did not recover S",
-    )
-
-    btc_cli(
-        "invalidateblock",
-        claim_blockhash,
-    )
-
-    try:
-        proc = swap_cmd(
-            "claim-blake",
-            swap_id,
-            role="bob",
-            expect_ok=False,
-        )
-
-        output = (
-            (proc.stdout or "")
-            + "\n"
-            + (proc.stderr or "")
-        )
-
-        require(
-            proc.returncode != 0,
-            "Bob claimed BLAKE after BTC claim reorg",
-        )
-
-        require(
-            (
-                "Bitcoin claim is no longer on the active chain"
-                in output
-                or
-                "Bitcoin claim is not confirmed"
-                in output
-            ),
-            (
-                "claim-blake failed for unexpected reason:\n"
-                + output[-1600:]
-            ),
-        )
-
-        ok(
-            "Bob refuses BLAKE claim after "
-            "BTC claim confirmation rollback"
-        )
-
-    finally:
-        btc_cli(
-            "reconsiderblock",
-            claim_blockhash,
-        )
-
-    print("reorg swap:", swap_id)
-
 
 
 def test_reorg_btc_refund() -> None:
@@ -1262,6 +2731,183 @@ def test_reorg_btc_refund() -> None:
     print("reorg refund swap:", swap_id)
 
 
+def test_cross_swap_btc_refund_replay() -> None:
+    banner("CROSS-SWAP BTC REFUND REPLAY")
+
+    swap_a = make_fresh_swap()
+    print("swap A:", swap_a)
+
+    # A must be announced before B is created, otherwise `new` may
+    # archive A as a superseded unannounced placeholder.
+    handshake(swap_a)
+
+    swap_b = make_fresh_swap()
+    print("swap B:", swap_b)
+    handshake(swap_b)
+
+    for swap_id in (swap_a, swap_b):
+        fund_blake_and_sync(swap_id)
+        fund_btc_and_sync(swap_id)
+
+    assert_state(
+        swap_a,
+        "alice",
+        "BTC_FUNDED",
+    )
+    assert_state(
+        swap_b,
+        "alice",
+        "BTC_FUNDED",
+    )
+
+    #
+    # Produce a genuine confirmed Bitcoin refund for A.
+    #
+    a_bob = load_state(
+        swap_a,
+        "bob",
+    )
+
+    current_btc = int(
+        btc_cli("getblockcount")
+    )
+
+    to_timeout = (
+        int(a_bob["btc_timeout"])
+        - current_btc
+    )
+
+    if to_timeout > 0:
+        mine_btc(to_timeout)
+
+    swap_cmd(
+        "refund-btc",
+        swap_a,
+        role="bob",
+    )
+
+    assert_state(
+        swap_a,
+        "bob",
+        "BTC_REFUNDED",
+    )
+
+    swap_cmd(
+        "publish-btc-refunded",
+        swap_a,
+        role="bob",
+    )
+
+    source_path = message_file(
+        swap_a,
+        "btc-refunded",
+    )
+
+    require(
+        source_path.exists(),
+        "swap A BTC refund announcement missing",
+    )
+
+    source_envelope = json.loads(
+        source_path.read_text()
+    )
+
+    #
+    # Reframe A's real confirmed refund as a message for B.  Keep B's
+    # public bindings valid so rejection must come from independent
+    # proof that the transaction spends B's exact HTLC.
+    #
+    replay = json.loads(
+        json.dumps(source_envelope)
+    )
+
+    if (
+        isinstance(replay, dict)
+        and replay.get("_file_transport_version") == 2
+        and isinstance(replay.get("message"), dict)
+    ):
+        payload = replay["message"]
+    else:
+        payload = replay
+
+    b_alice = load_state(
+        swap_b,
+        "alice",
+    )
+
+    payload["swap_id"] = swap_b
+    payload["secret_hash"] = b_alice["secret_hash"]
+
+    destination_path = message_file(
+        swap_b,
+        "btc-refunded",
+    )
+
+    original_destination = (
+        destination_path.read_text()
+        if destination_path.exists()
+        else None
+    )
+
+    try:
+        destination_path.write_text(
+            json.dumps(
+                replay,
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n"
+        )
+
+        proc = swap_cmd(
+            "receive-btc-refunded",
+            swap_b,
+            role="alice",
+            expect_ok=False,
+        )
+
+        expect_failure(
+            "cross-swap BTC refund replay",
+            proc,
+            "does not spend this swap's HTLC",
+        )
+
+        assert_state(
+            swap_b,
+            "alice",
+            "BTC_FUNDED",
+        )
+
+        rejected = load_state(
+            swap_b,
+            "alice",
+        )
+
+        require(
+            rejected.get("btc_refund_txid") is None,
+            "cross-swap BTC refund replay persisted refund txid",
+        )
+
+        require(
+            rejected.get("btc_refund_blockhash") is None,
+            "cross-swap BTC refund replay persisted refund blockhash",
+        )
+
+    finally:
+        if original_destination is None:
+            destination_path.unlink(
+                missing_ok=True
+            )
+        else:
+            destination_path.write_text(
+                original_destination
+            )
+
+    ok(
+        "genuine BTC refund from another swap rejected by exact HTLC binding"
+    )
+
+
 def test_refund() -> None:
     banner("TWO-FUNDED REFUND PATH")
     swap_id = make_fresh_swap()
@@ -1278,8 +2924,12 @@ def test_refund() -> None:
         "early Bitcoin refund rejected as non-final" in early.stdout,
         "early BTC refund did not prove non-final rejection",
     )
+    require(
+        "PASS: no transaction was broadcast" in early.stdout,
+        "early BTC refund did not use the non-broadcast path",
+    )
     assert_state(swap_id, "bob", "BTC_FUNDED")
-    ok("early BTC refund rejected")
+    ok("early BTC refund rejected without broadcasting")
 
     bob = load_state(swap_id, "bob")
     current_btc = int(btc_cli("getblockcount"))
@@ -1300,6 +2950,60 @@ def test_refund() -> None:
     swap_cmd("receive-btc-refunded", swap_id, role="alice")
     assert_state(swap_id, "alice", "BTC_REFUNDED")
     ok("duplicate BTC refund receive")
+
+    # A later authenticated message for the same settlement type must
+    # not be allowed to replace the already-recorded refund identity.
+    refund_msg = message_file(
+        swap_id,
+        "btc-refunded",
+    )
+
+    original = mutate_message(
+        refund_msg,
+        lambda d: d.__setitem__(
+            "btc_refund_txid",
+            "ab" * 32,
+        ),
+    )
+
+    try:
+        proc = swap_cmd(
+            "receive-btc-refunded",
+            swap_id,
+            role="alice",
+            expect_ok=False,
+        )
+
+        expect_failure(
+            "conflicting BTC refund replay",
+            proc,
+            "conflicting BTC refund",
+        )
+
+        assert_state(
+            swap_id,
+            "alice",
+            "BTC_REFUNDED",
+        )
+
+        after_conflict = load_state(
+            swap_id,
+            "alice",
+        )
+
+        require(
+            after_conflict.get("btc_refund_txid")
+            != "ab" * 32,
+            "conflicting BTC refund replay replaced durable txid",
+        )
+
+    finally:
+        restore_message(
+            refund_msg,
+            original,
+        )
+
+    ok("conflicting BTC refund replay rejected")
 
     alice = load_state(swap_id, "alice")
     current_blake = int(blake_cli("getblockcount"))
@@ -1331,6 +3035,27 @@ def test_refund() -> None:
 
     print("refund swap:", swap_id)
 
+
+def blake_amount_wire(record) -> str:
+    """
+    The canonical wire rendering of a stored swap's BLAKE amount.
+
+    State records carry `blake_amount_base_units` as an integer; earlier
+    records carried `blake_amount` as a JSON number. Suites that hand
+    build wire messages must render the *same* string the engine would,
+    so the formatting lives here once instead of being re-derived (and
+    drifting) in each suite.
+    """
+    if record.get("blake_amount_base_units") is not None:
+        units = int(record["blake_amount_base_units"])
+    else:
+        units = int(
+            Decimal(str(record["blake_amount"])) * Decimal(100_000_000)
+        )
+
+    value = Decimal(units) / Decimal(100_000_000)
+
+    return format(value.normalize(), "f")
 
 
 def message_file(swap_id: str, message_type: str) -> Path:
@@ -1869,13 +3594,15 @@ def test_race() -> None:
             ):
                 env.pop(key, None)
 
+            #
+            # Same node resolution as run(): the engine child must not
+            # fall back to its built-in author-host defaults.
+            #
+            for variable, value in node_env().items():
+                env.setdefault(variable, value)
+
             env["BLAKE_SWAP_TRANSPORT"] = "file"
             env["BLAKE_SWAP_NOSTR_RELAYS"] = "ws://127.0.0.1:1"
-            env["BLAKE_SWAP_BTC_CLI"] = str(BTC_CLI)
-            env["BLAKE_SWAP_BTC_DATADIR"] = str(BTC_DATADIR)
-            env["BLAKE_SWAP_BLAKE_CLI"] = str(BLAKE_CLI)
-            env["BLAKE_SWAP_BLAKE_DATADIR"] = str(BLAKE_DATADIR)
-            env["BLAKE_SWAP_REGTEST"] = "1"
 
             env["BLAKE_SWAP_ROLE"] = "bob"
             env["BLAKE_SWAP_STATE_DIR"] = str(
@@ -2102,7 +3829,6 @@ def test_race() -> None:
         "race swaps:",
         " ".join(race_swaps),
     )
-
 
 
 def test_market_take_retry_idempotence():
@@ -2387,29 +4113,94 @@ def test_market_take_retry_idempotence():
             )
 
 
-
 def preflight() -> None:
-    for path, label in [
-        (SWAP_V2, "swap_v2.py"),
-        (BTC_CLI, "Bitcoin CLI"),
-        (BLAKE_CLI, "BLAKE CLI"),
-    ]:
-        require(path.exists(), f"{label} not found: {path}")
+    """
+    Verify that this suite can run.
+
+    Missing node configuration or an unreachable node is a *prerequisite*
+    problem, not a test failure, so it skips with exit code 77 and an
+    actionable diagnostic. A broken repository or an engine that does
+    not compile is a genuine failure.
+    """
+
+    problems = node_config_problems()
+
+    if problems:
+        skip(
+            "chain node prerequisites are not satisfied",
+            details=node_config_summary() + [""] + problems,
+            hint=(
+                "See tests/README.md for how to point the suites at "
+                "your nodes."
+            ),
+        )
+
+    require(
+        SWAP_V2.exists(),
+        f"swap_v2.py not found: {SWAP_V2}",
+    )
 
     # Syntax check the target implementation before touching regtest.
     p = run([sys.executable, "-m", "py_compile", SWAP_V2])
     require(p.returncode == 0, "swap_v2.py does not compile")
 
-    # RPC reachability.
-    int(btc_cli("getblockcount"))
-    int(blake_cli("getblockcount"))
+    # RPC reachability: configured but not running is a prerequisite
+    # problem, not a test failure.
+    try:
+        int(btc_cli("getblockcount"))
+    except Exception as e:
+        skip(
+            "Bitcoin RPC is not reachable",
+            details=node_config_summary() + ["", str(e)],
+        )
+
+    try:
+        int(blake_cli("getblockcount"))
+    except Exception as e:
+        skip(
+            "BLAKE RPC is not reachable",
+            details=node_config_summary() + ["", str(e)],
+        )
+
+    #
+    # The suites need two separate signing wallets on each chain. Create
+    # them if they are missing so that a fresh regtest node is enough.
+    #
+    try:
+        ensure_test_wallets()
+    except Exception as e:
+        require(
+            False,
+            "could not create or load the alice/bob test wallets: "
+            f"{e}",
+        )
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "suite",
-        choices=["happy", "refund", "mallory", "recovery", "race", "market-retry", "market-roles", "reverse-market", "role-guard", "pending-btc-claim", "pending-blake-claim", "pending-btc-refund", "pending-blake-refund", "all"],
+        choices=[
+            "happy",
+            "refund",
+            "mallory",
+            "recovery",
+            "race",
+            "market-retry",
+            "market-roles",
+            "reverse-market",
+            "role-guard",
+            "pending-btc-claim",
+            "pending-blake-claim",
+            "pending-btc-refund",
+            "pending-blake-refund",
+            "reorg-btc-claim",
+            "reorg-btc-refund",
+            "cross-swap-funding",
+            "cross-swap-claim",
+            "cross-swap-refund",
+            "all",
+        ],
         nargs="?",
         default="all",
     )
@@ -2435,6 +4226,39 @@ def main() -> int:
                 test_happy()
             except Exception as e:
                 fail("HAPPY PATH", str(e))
+                if args.suite != "all":
+                    raise
+
+        if args.suite in ("cross-swap-funding", "all"):
+            try:
+                test_cross_swap_funding_replay()
+            except Exception as e:
+                fail(
+                    "CROSS-SWAP FUNDING REPLAY",
+                    str(e),
+                )
+                if args.suite != "all":
+                    raise
+
+        if args.suite in ("cross-swap-claim", "all"):
+            try:
+                test_cross_swap_btc_claim_replay()
+            except Exception as e:
+                fail(
+                    "CROSS-SWAP BTC CLAIM REPLAY",
+                    str(e),
+                )
+                if args.suite != "all":
+                    raise
+
+        if args.suite in ("cross-swap-refund", "all"):
+            try:
+                test_cross_swap_btc_refund_replay()
+            except Exception as e:
+                fail(
+                    "CROSS-SWAP BTC REFUND REPLAY",
+                    str(e),
+                )
                 if args.suite != "all":
                     raise
 
@@ -2561,7 +4385,7 @@ def main() -> int:
                 if args.suite != "all":
                     raise
 
-        if args.suite == "all":
+        if args.suite in ("reorg-btc-claim", "all"):
             try:
                 test_reorg_btc_claim()
             except Exception as e:
@@ -2569,8 +4393,10 @@ def main() -> int:
                     "BTC CLAIM REORG SAFETY",
                     str(e),
                 )
+                if args.suite != "all":
+                    raise
 
-        if args.suite == "all":
+        if args.suite in ("reorg-btc-refund", "all"):
             try:
                 test_reorg_btc_refund()
             except Exception as e:
@@ -2578,6 +4404,8 @@ def main() -> int:
                     "BTC REFUND REORG SAFETY",
                     str(e),
                 )
+                if args.suite != "all":
+                    raise
 
         if args.suite in ("refund", "all"):
             try:
@@ -3358,7 +5186,12 @@ def test_reverse_market_bob_selection() -> None:
                 public_swap,
             ):
                 built["swap_id"] = public_swap.swap_id
-                built["blake_amount"] = public_swap.blake_amount
+                built["blake_amount"] = blake_amount_wire(
+                    {
+                        "blake_amount_base_units":
+                            public_swap.blake_amount_base_units,
+                    }
+                )
                 built["btc_sats"] = public_swap.btc_sats
 
                 event = {

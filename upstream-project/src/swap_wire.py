@@ -35,6 +35,11 @@ class WireError(ValueError):
 
 
 SWAP_ID_RE = re.compile(r"^[0-9a-f]{12}$")
+#
+# BLAKE amounts carry at most 8 decimal places, like the chain.
+#
+AMOUNT_DECIMALS = 8
+
 HEX_32_RE = re.compile(r"^[0-9a-f]{64}$")
 PUBKEY_RE = re.compile(r"^(02|03)[0-9a-f]{64}$")
 
@@ -58,6 +63,13 @@ BASE_FIELDS = {
 
 SCHEMAS = {
     "offer": {
+        #
+        # The v1.5 timeout metadata is mandatory, not optional:
+        # _validate_offer rejects an offer without it, and the engine's
+        # validate_v15_offer_timeouts does the same. It is listed here as
+        # required so that a consumer building from SCHEMAS alone cannot
+        # produce an offer the protocol will refuse.
+        #
         "required": {
             "type",
             "swap_id",
@@ -69,13 +81,12 @@ SCHEMAS = {
             "created_at",
             "blake_alice_pub",
             "btc_alice_pub",
-        },
-        "optional": {
             "timeout_policy_version",
             "btc_timeout_window_seconds",
             "blake_timeout_window_seconds",
             "bob_recovery_seconds",
         },
+        "optional": set(),
     },
 
     "accept": {
@@ -277,7 +288,47 @@ def _require_amount(
             f"{field} must be positive"
         )
 
+    #
+    # The protocol's smallest unit is one base unit (8 decimal places,
+    # matching the chain). An amount finer than that cannot be put on a
+    # chain, so accepting it would mean the message and the settlement
+    # disagree about the trade. Refuse it rather than rounding.
+    #
+    scaled = amount * (10 ** AMOUNT_DECIMALS)
+
+    if scaled != scaled.to_integral_value():
+        raise WireError(
+            f"{field} must not be finer than {AMOUNT_DECIMALS} decimal "
+            "places"
+        )
+
     return amount
+
+
+def format_amount(value) -> str:
+    """
+    The canonical decimal rendering of a wire amount.
+
+    Always a plain decimal string, never exponent notation, and never
+    finer than the protocol's smallest unit. Independent implementations
+    can use this to produce a byte-identical payload.
+    """
+    try:
+        amount = Decimal(str(value))
+    except InvalidOperation as e:
+        raise WireError(
+            f"amount {value!r} is not a decimal number"
+        ) from e
+
+    if not amount.is_finite() or amount <= 0:
+        raise WireError("amount must be a positive finite decimal")
+
+    rendered = format(amount.normalize(), "f")
+
+    if Decimal(rendered) != amount:
+        raise WireError("amount lost precision while rendering")
+
+    return rendered
 
 
 def _validate_common(
@@ -390,36 +441,15 @@ def _validate_offer(message: dict) -> None:
         "timeout_policy_version"
     )
 
-    timeout_metadata = {
-        "btc_timeout_window_seconds",
-        "blake_timeout_window_seconds",
-        "bob_recovery_seconds",
-    }
-
-    present_metadata = (
-        timeout_metadata
-        & set(message)
-    )
-
-    if version is None:
-        raise WireError(
-            "timeout_policy_version is required"
-        )
-
+    #
+    # The four v1.5 fields are `required` in SCHEMAS["offer"], so the
+    # generic required-field check has already proved that the version is
+    # present and that the three window fields are. Only the version's
+    # *value* is left to check here.
+    #
     if version != "1.5":
         raise WireError(
             "unsupported timeout_policy_version"
-        )
-
-    missing = (
-        timeout_metadata
-        - set(message)
-    )
-
-    if missing:
-        raise WireError(
-            "v1.5 offer missing timeout field(s): "
-            + ", ".join(sorted(missing))
         )
 
     btc_window = _require_positive_int(

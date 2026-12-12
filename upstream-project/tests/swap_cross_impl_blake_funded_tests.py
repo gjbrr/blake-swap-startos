@@ -52,7 +52,7 @@ def main():
     p = h.swap_cmd(
         "new",
         "--blake",
-        "10",
+        "0.001",
         "--sats",
         "25000",
         role="alice",
@@ -139,7 +139,7 @@ def main():
         "--secret-hash",
         alice["secret_hash"],
         "--blake-amount",
-        str(alice["blake_amount"]),
+        h.blake_amount_wire(alice),
         "--blake-timeout",
         str(alice["blake_timeout"]),
         "--txid",
@@ -148,8 +148,7 @@ def main():
         str(alice["blake_funding_vout"]),
     ]
 
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(SRC)
+    env = h.tool_env()
 
     result = subprocess.run(
         cmd,

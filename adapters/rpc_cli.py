@@ -15,9 +15,10 @@ class AdapterError(RuntimeError):
     pass
 
 
-def parse_cli(argv):
+def parse_cli(argv, stdin_text=None):
     wallet = None
     positional = []
+    read_stdin = False
 
     for arg in argv:
         if arg.startswith("-rpcwallet="):
@@ -36,6 +37,10 @@ def parse_cli(argv):
         if arg == "-regtest":
             continue
 
+        if arg == "-stdin":
+            read_stdin = True
+            continue
+
         if arg.startswith("-datadir="):
             if not arg.split("=", 1)[1]:
                 raise AdapterError("empty -datadir value")
@@ -47,6 +52,26 @@ def parse_cli(argv):
             )
 
         positional.append(arg)
+
+    if read_stdin:
+        if positional:
+            raise AdapterError(
+                "-stdin cannot be combined with "
+                "positional arguments"
+            )
+
+        if stdin_text is None:
+            stdin_text = sys.stdin.read()
+
+        # bitcoin-cli requires the argument list to end with a
+        # newline. Each line is one argument, including an empty
+        # line, which is an empty string argument.
+        if stdin_text == "" or not stdin_text.endswith("\n"):
+            raise AdapterError(
+                "-stdin input must end with a newline"
+            )
+
+        positional = stdin_text.splitlines()
 
     if not positional:
         raise AdapterError("missing RPC method")
@@ -595,7 +620,13 @@ def btc_scan_funding_range(
 
 
 
-def blake_request(wallet, method, params):
+def blake_endpoint():
+    """
+    Load the StartOS BLAKE RPC bridge.
+
+    Returns:
+        (rpc_url, username, password, ssl_context)
+    """
     base_url = os.environ.get(
         "BLAKE_SWAP_BLAKE_RPC_URL",
         "",
@@ -630,6 +661,34 @@ def blake_request(wallet, method, params):
         1,
     )
 
+    return (
+        base_url,
+        username,
+        password,
+        None,
+    )
+
+
+def chain_endpoint(kind):
+    if kind == "blake":
+        return blake_endpoint()
+
+    if kind == "btc":
+        return btc_connection()
+
+    raise AdapterError(
+        "RPC adapter kind is not configured"
+    )
+
+
+def blake_request(wallet, method, params):
+    (
+        base_url,
+        username,
+        password,
+        _context,
+    ) = blake_endpoint()
+
     return rpc_request(
         url=wallet_rpc_url(
             base_url,
@@ -663,6 +722,268 @@ def btc_request(wallet, method, params):
     )
 
 
+def coin_base_units(value):
+    """
+    Exact integer base units from a node-reported coin amount.
+
+    Both chains use 8 decimal places. A value finer than one base
+    unit is refused rather than rounded into a different amount.
+    """
+    from decimal import Decimal, InvalidOperation
+
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        raise AdapterError(
+            "mempool output amount is invalid"
+        ) from None
+
+    if not amount.is_finite():
+        raise AdapterError(
+            "mempool output amount is invalid"
+        )
+
+    scaled = amount * Decimal(100_000_000)
+
+    if scaled != scaled.to_integral_value():
+        raise AdapterError(
+            "mempool output amount is not a whole base unit"
+        )
+
+    return int(scaled)
+
+
+def script_addresses(script):
+    if not isinstance(script, dict):
+        return []
+
+    addresses = []
+
+    address = script.get("address")
+
+    if isinstance(address, str):
+        addresses.append(address)
+
+    legacy = script.get("addresses")
+
+    if isinstance(legacy, list):
+        addresses.extend(
+            item
+            for item in legacy
+            if isinstance(item, str)
+        )
+
+    return addresses
+
+
+def mempool_output_matches(tx, txid, address):
+    """
+    Outputs in one verbose transaction that pay `address`.
+
+    Each match is the record `observe_pending_funding` expects:
+    txid, vout, address, and integer base units.
+    """
+    if (
+        not isinstance(tx, dict)
+        or tx.get("txid") != txid
+        or not isinstance(tx.get("vout"), list)
+    ):
+        raise AdapterError(
+            "invalid mempool transaction response"
+        )
+
+    matches = []
+
+    for output in tx["vout"]:
+        if not isinstance(output, dict):
+            raise AdapterError(
+                "invalid mempool transaction response"
+            )
+
+        if address not in script_addresses(
+            output.get("scriptPubKey")
+        ):
+            continue
+
+        vout = output.get("n")
+
+        if type(vout) is not int or isinstance(vout, bool):
+            raise AdapterError(
+                "invalid mempool transaction response"
+            )
+
+        matches.append({
+            "txid": txid,
+            "vout": vout,
+            "base_units": coin_base_units(
+                output.get("value")
+            ),
+            "address": address,
+        })
+
+    return matches
+
+
+def _mempool_snapshot(url, username, password, context):
+    snapshot = rpc_request(
+        url=url,
+        username=username,
+        password=password,
+        ssl_context=context,
+        method="getrawmempool",
+        params=[False, True],
+    )
+
+    if (
+        not isinstance(snapshot, dict)
+        or not isinstance(snapshot.get("txids"), list)
+        or type(snapshot.get("mempool_sequence")) is not int
+    ):
+        raise AdapterError(
+            "consistent mempool observation unavailable"
+        )
+
+    txids = snapshot["txids"]
+
+    if any(not isinstance(txid, str) for txid in txids):
+        raise AdapterError(
+            "mempool transaction id is invalid"
+        )
+
+    if len(txids) != len(set(txids)):
+        raise AdapterError(
+            "duplicate mempool transaction ids"
+        )
+
+    return snapshot["mempool_sequence"], txids
+
+
+def _chain_tip(url, username, password, context):
+    count = rpc_request(
+        url=url,
+        username=username,
+        password=password,
+        ssl_context=context,
+        method="getblockcount",
+        params=[],
+    )
+
+    if type(count) is not int or isinstance(count, bool):
+        raise AdapterError("block count is invalid")
+
+    tip = rpc_request(
+        url=url,
+        username=username,
+        password=password,
+        ssl_context=context,
+        method="getblockhash",
+        params=[count],
+    )
+
+    if not isinstance(tip, str) or len(tip) != 64:
+        raise AdapterError("block hash is invalid")
+
+    return tip
+
+
+def scan_mempool_address(kind, _wallet, address):
+    """
+    Find unconfirmed outputs paying one address.
+
+    The engine calls this instead of walking the mempool itself when
+    the CLI basename is btc-rpc-cli or blake-rpc-cli. The scan is
+    complete only when the tip and the mempool sequence are unchanged
+    from the start of the read to the end. A race returns
+    completed false so the engine retries rather than treating a
+    partial read as "no funding".
+    """
+    (
+        rpc_url,
+        username,
+        password,
+        context,
+    ) = chain_endpoint(kind)
+
+    # Mempool and header RPCs are node-level. A wallet path is not
+    # required, and pending funding can be observed before the
+    # command has selected a wallet.
+    url = rpc_url
+
+    tip = _chain_tip(
+        url,
+        username,
+        password,
+        context,
+    )
+
+    sequence, txids = _mempool_snapshot(
+        url,
+        username,
+        password,
+        context,
+    )
+
+    matches = []
+    inconsistent = False
+
+    for offset in range(0, len(txids), 40):
+        chunk = txids[offset:offset + 40]
+
+        try:
+            decoded = rpc_batch_request(
+                url=url,
+                username=username,
+                password=password,
+                ssl_context=context,
+                calls=[
+                    (
+                        "getrawtransaction",
+                        [txid, True],
+                    )
+                    for txid in chunk
+                ],
+            )
+        except AdapterError:
+            inconsistent = True
+            break
+
+        for txid, tx in zip(chunk, decoded):
+            matches.extend(
+                mempool_output_matches(
+                    tx,
+                    txid,
+                    address,
+                )
+            )
+
+    tip_after = _chain_tip(
+        url,
+        username,
+        password,
+        context,
+    )
+
+    sequence_after, txids_after = _mempool_snapshot(
+        url,
+        username,
+        password,
+        context,
+    )
+
+    completed = (
+        not inconsistent
+        and tip_after == tip
+        and sequence_after == sequence
+        and set(txids_after) == set(txids)
+    )
+
+    return {
+        "completed": completed,
+        "tip": tip if completed else tip_after,
+        "matches": matches if completed else [],
+    }
+
+
 def main():
     kind = os.environ.get(
         "BLAKE_SWAP_RPC_ADAPTER_KIND",
@@ -674,7 +995,23 @@ def main():
             sys.argv[1:]
         )
 
-        if kind == "blake":
+        if method == "scan-mempool-address":
+            if (
+                len(params) != 1
+                or not isinstance(params[0], str)
+                or not params[0]
+            ):
+                raise AdapterError(
+                    "scan-mempool-address requires "
+                    "one address"
+                )
+
+            result = scan_mempool_address(
+                kind,
+                wallet,
+                params[0],
+            )
+        elif kind == "blake":
             result = blake_request(
                 wallet,
                 method,

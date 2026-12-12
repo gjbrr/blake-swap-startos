@@ -84,7 +84,12 @@ def wire_write(
         ),
     ]
 
-    env = os.environ.copy()
+    #
+    # The writer addresses the FILE transport itself, so it must be
+    # told the same message directory the harness uses, and the same
+    # chain nodes for any value it has to verify.
+    #
+    env = h.tool_env()
     env["PYTHONPATH"] = str(SRC)
 
     p = subprocess.run(
@@ -134,7 +139,7 @@ def main():
     p = h.swap_cmd(
         "new",
         "--blake",
-        "10",
+        "0.001",
         "--sats",
         "25000",
         role="alice",
@@ -164,7 +169,7 @@ def main():
         "offer",
         {
             "blake_amount":
-                str(alice["blake_amount"]),
+                h.blake_amount_wire(alice),
 
             "btc_sats":
                 int(alice["btc_sats"]),
@@ -295,7 +300,7 @@ def main():
                 alice["secret_hash"],
 
             "blake_amount":
-                str(alice["blake_amount"]),
+                h.blake_amount_wire(alice),
 
             "blake_timeout":
                 int(alice["blake_timeout"]),

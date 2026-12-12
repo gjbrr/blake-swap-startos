@@ -29,6 +29,12 @@ This remains an alpha package for private development and testing. The package
 has been built, sideloaded, and exercised on StartOS hardware, but publication
 is blocked until licensing and package metadata are resolved.
 
+Package `1.0.0:1` vendors the Python engine from `blake-swap` `dev` at
+`6ade47a590e30d9b0591a2109494e9fee7c0c394`. Publishing a mainnet offer writes a
+journal on the package volume. The engine refuses reverse (`btc-for-blake`)
+mainnet publication and acceptance. Saved configuration and swap records are
+unchanged by the upgrade.
+
 <!--
 TODO: fill in the sections below, then delete these comments.
 

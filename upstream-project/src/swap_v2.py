@@ -5,30 +5,45 @@ import argparse
 import hashlib
 import json
 import secrets
+import sys
 import time
 import uuid
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN
 
 from dataclasses import dataclass, asdict
 from enum import Enum
 from pathlib import Path
 
+#
+# The canonical wire schema. The dependency is one-way: this module may
+# import swap_wire, and swap_wire must never import this one, so the
+# schema stays usable by the independent tools that speak the protocol
+# without the engine.
+#
+import swap_wire
+
 from swap_timeout_policy import (
     TimeoutPolicy,
     build_timeout_plan,
+    build_proposal_timeout_plan,
     validate_timeout_plan,
 )
 
 from fee_policy import (
     choose_fee_rate_sat_vb,
+    coin_per_kvb_to_sat_vb,
     fee_for_vsize,
     enforce_fee_cap,
+    ABSOLUTE_CAP_ENV,
+    PERCENT_CAP_ENV,
 )
 
-import subprocess
+import errno
+import fcntl
 import os
 import shlex
-import fcntl
+import shutil
+import subprocess
 
 BASE_SWAP_DIR = Path(
     os.environ.get(
@@ -44,21 +59,425 @@ MESSAGE_DIR = Path(
     )
 ).expanduser()
 
+# Verified Nostr event cache. Created once here, so that path
+# computations on read-only reconciliation paths have no side effects.
+NOSTR_EVENT_CACHE_DIR = BASE_SWAP_DIR / "nostr-event-cache"
+
 for directory in (
     BASE_SWAP_DIR,
     MESSAGE_DIR,
+    NOSTR_EVENT_CACHE_DIR,
 ):
     directory.mkdir(parents=True, exist_ok=True)
 
+MAINNET_DISCOVERY_COMMANDS = frozenset({
+    "dashboard",
+    "market",
+    "market-state",
+    "market-takes",
+    "market-matches",
+    "list",
+    "show",
+    "take-market-offer",
+    "accept-market-match",
+    "receive-blake-funded",
+    "reconcile",
+})
+
+MAINNET_DISCOVERY_RPC_METHODS = frozenset({
+    "getrawmempool",
+    "scan-mempool-address",
+    "getindexinfo",
+    "scanblocks",
+    "getblockchaininfo",
+    "getblockhash",
+    "getblockcount",
+    "estimatesmartfee",
+    "getmempoolinfo",
+    "getaddressinfo",
+    "getnewaddress",
+    "gettxout",
+    "getblock",
+    "getdescriptorinfo",
+    "deriveaddresses",
+    "getrawtransaction",
+    "listwallets",
+    "getbalances",
+})
+
+MAINNET_DASHBOARD_RPC_METHODS = frozenset({
+    "getrawmempool",
+    "scan-mempool-address",
+    "getindexinfo",
+    "scanblocks",
+    "getblockchaininfo",
+    "getblockhash",
+    "getblockcount",
+    "getaddressinfo",
+    "gettxout",
+    "getblock",
+    "getdescriptorinfo",
+    "deriveaddresses",
+    "getrawtransaction",
+    "listwallets",
+    "getbalances",
+})
+
+MAINNET_PUBLICATION_COMMANDS = frozenset({
+    "publish-market-offer",
+    "cancel-market-offer",
+})
+
+MAINNET_PUBLICATION_RPC_METHODS = frozenset({
+    "estimatesmartfee",
+    "getmempoolinfo",
+})
+
+MAINNET_NEGOTIATION_COMMANDS = frozenset({
+    "accept-market-take",
+})
+
+_MAINNET_NEGOTIATION_COMMAND = None
+
+
+def guard_mainnet_negotiation_rpc(label, wallet, args):
+    method = args[0] if args else None
+
+    if label not in {"Bitcoin", "BLAKE"}:
+        raise ChainConfigurationError(
+            "Unknown negotiation chain"
+        )
+
+    if wallet is None:
+        allowed = {
+            "getblockchaininfo",
+            "getblockhash",
+            "getblockcount",
+        }
+
+        if label == "Bitcoin":
+            allowed.update({
+                "estimatesmartfee",
+                "getmempoolinfo",
+            })
+
+        if method in allowed:
+            return
+
+    else:
+        expected = (
+            BTC_WALLET if label == "Bitcoin"
+            else BLAKE_WALLET
+        )
+
+        if (
+            expected
+            and wallet == expected
+            and method in {
+                "getnewaddress",
+                "getaddressinfo",
+            }
+        ):
+            return
+
+    raise ChainConfigurationError(
+        f"Negotiation RPC firewall blocked {method!r}"
+    )
+
+
+_MAINNET_PUBLICATION_COMMAND = None
+
+_MAINNET_DASHBOARD_ACTIVE = False
+
+_MAINNET_DISCOVERY_ACTIVE = False
+
+_MAINNET_SETTLEMENT_ACTIVE = False
+
+# blake-for-btc funding, claims, refunds, and the coordination those
+# need in order to resume. btc-for-blake is deliberately absent.
+MAINNET_BLAKE_FOR_BTC_COMMANDS = frozenset({
+    "next",
+    "accept-take",
+    "accept-match",
+    "fund",
+    "fund-blake",
+    "fund-btc",
+    "verify-blake",
+    "verify-btc",
+    "claim-btc",
+    "claim-blake",
+    "extract-secret",
+    "refund-blake",
+    "refund-btc",
+    "publish-offer",
+    "accept-offer",
+    "receive-accept",
+    "publish-blake-funded",
+    "publish-btc-funded",
+    "receive-btc-funded",
+    "publish-btc-claimed",
+    "receive-btc-claimed",
+    "publish-blake-claimed",
+    "receive-blake-claimed",
+    "publish-btc-refunded",
+    "receive-btc-refunded",
+    "complete",
+    "refresh-timeouts",
+    "sync-funding",
+    "sync-settlement",
+    "watch-htlc",
+    "recovery-plan",
+    "rebroadcast-nostr-event",
+    "resume",
+    "resume-all",
+    "run",
+})
+
+MAINNET_REVERSE_COMMANDS = frozenset({
+    "accept-reverse-market-match",
+    "accept-reverse-swap-offer",
+})
+
+# Every chain method the settlement path already calls, except
+# generatetoaddress. Mining is not a mainnet operation.
+MAINNET_SETTLEMENT_RPC_METHODS = frozenset({
+    "getrawmempool",
+    "scan-mempool-address",
+    "getindexinfo",
+    "scanblocks",
+    "getblockchaininfo",
+    "getblockhash",
+    "getblockcount",
+    "estimatesmartfee",
+    "getmempoolinfo",
+    "getmempoolentry",
+    "getaddressinfo",
+    "getnewaddress",
+    "gettxout",
+    "getblock",
+    "getdescriptorinfo",
+    "deriveaddresses",
+    "getrawtransaction",
+    "listwallets",
+    "getbalances",
+    "getwalletinfo",
+    "gettransaction",
+    "listtransactions",
+    "listunspent",
+    "decoderawtransaction",
+    "decodepsbt",
+    "createrawtransaction",
+    "converttopsbt",
+    "finalizepsbt",
+    "utxoupdatepsbt",
+    "walletprocesspsbt",
+    "help",
+    "testmempoolaccept",
+    "loadwallet",
+    "createwallet",
+    "importdescriptors",
+    "sendtoaddress",
+    "sendrawtransaction",
+})
+
+
+class ChainConfigurationError(RuntimeError):
+    """Required chain-node configuration is missing."""
+
+
+def refuse_mainnet_reverse():
+    """btc-for-blake stays off on mainnet, whichever command reached it."""
+    if BLAKE_NETWORK != "main":
+        return
+
+    raise ChainConfigurationError(
+        "Reverse mainnet acceptance is not enabled yet"
+    )
+
+
+def reverse_swap_recorded(swap_id):
+    """
+    Whether local market records bind this swap to btc-for-blake.
+
+    Forward blake-for-btc bindings do not carry that direction. An
+    unreadable binding for this swap fails closed: a spend must not
+    proceed when the direction cannot be read.
+    """
+    if not isinstance(swap_id, str) or not swap_id:
+        return False
+
+    binding = market_match_binding_dir() / f"{swap_id}.json"
+    candidates = []
+
+    if binding.exists():
+        candidates.append(binding)
+
+    selection_dir = BASE_SWAP_DIR / "market-selections"
+
+    if selection_dir.is_dir():
+        candidates.extend(
+            path for path in selection_dir.glob("*.json")
+            if path.is_file()
+        )
+
+    for path in candidates:
+        try:
+            with open(path) as handle:
+                data = json.load(handle)
+        except (OSError, ValueError) as exc:
+            if path == binding:
+                raise ChainConfigurationError(
+                    "Reverse-settlement check could not read "
+                    f"{path}; refusing to guess"
+                ) from exc
+            continue
+
+        if not isinstance(data, dict):
+            continue
+
+        if path != binding and data.get("swap_id") != swap_id:
+            continue
+
+        if data.get("direction") == MARKET_DIRECTION_BTC_FOR_BLAKE:
+            return True
+
+        if (
+            data.get("version") == 2
+            and data.get("maker_role") == "bob"
+        ):
+            return True
+
+    return False
+
+
+# One margin for both chains. The Go engine reads this same variable,
+# defaults it to 2, and applies it to ClaimBTC and ClaimBlake. There is
+# no separate BLAKE name there, so this engine does not invent one.
+CLAIM_MARGIN_ENV = "BLAKE_SWAP_RUN_MIN_BTC_CLAIM_BLOCKS"
+DEFAULT_CLAIM_MARGIN_BLOCKS = 2
+
+
+def claim_margin_blocks():
+    """
+    Blocks a new claim must leave before the refund timelock.
+
+    A claim inside the margin publishes the preimage while the
+    counterparty's refund is also valid, so the claim can lose the
+    trade. The same number is used for Bitcoin and BLAKE.
+    """
+    raw = os.environ.get(
+        CLAIM_MARGIN_ENV,
+        str(DEFAULT_CLAIM_MARGIN_BLOCKS),
+    )
+
+    try:
+        margin = int(str(raw).strip())
+    except ValueError:
+        raise ValueError(
+            f"{CLAIM_MARGIN_ENV} must be an integer"
+        ) from None
+
+    if margin < 1:
+        raise ValueError(
+            f"{CLAIM_MARGIN_ENV} must be >= 1"
+        )
+
+    return margin
+
+
+def require_claim_margin(chain, timeout):
+    """
+    Refuse a new claim that would race the refund timelock.
+
+    The height is read from that chain here, so a direct command, run,
+    and resume all see the same rule. A claim the record already names
+    does not call this: that path is recovery, and the preimage is
+    already public. A non-positive timeout has no timelock to race.
+    """
+    timeout = int(timeout)
+
+    if timeout <= 0:
+        return
+
+    margin = claim_margin_blocks()
+    cli = btc_cli if chain == "btc" else blake_cli
+    height = int(cli("getblockcount"))
+
+    if height >= timeout - margin:
+        label = "Bitcoin" if chain == "btc" else "BLAKE"
+        raise RuntimeError(
+            f"{label} claim refused: height {height} is within "
+            f"{margin} blocks of the refund timelock {timeout}, "
+            "so the claim would race a refund"
+        )
+
+
+def guard_mainnet_spend(swap_id=None):
+    """
+    Mainnet funding, claims, and refunds.
+
+    Mining is refused before any broadcast. A swap bound to
+    btc-for-blake is refused even when the blake-for-btc opt-in is set.
+    Regtest returns immediately.
+    """
+    if BLAKE_NETWORK != "main":
+        return
+
+    auto_mine_enabled()
+
+    if swap_id and reverse_swap_recorded(swap_id):
+        raise ChainConfigurationError(
+            "Reverse mainnet settlement is not enabled. "
+            "btc-for-blake funding, claims, and refunds stay refused."
+        )
+
+
+def guard_mainnet_settlement_rpc(label, wallet, args):
+    """RPC firewall for an opted-in blake-for-btc settlement command."""
+    method = args[0] if args else None
+
+    if method not in MAINNET_SETTLEMENT_RPC_METHODS:
+        raise ChainConfigurationError(
+            f"Settlement RPC firewall blocked {method!r}"
+        )
+
+    if method == "sendtoaddress":
+        expected = (
+            BTC_WALLET if label == "Bitcoin"
+            else BLAKE_WALLET if label == "BLAKE"
+            else None
+        )
+
+        if wallet != expected:
+            raise ChainConfigurationError(
+                "Settlement RPC firewall refused sendtoaddress "
+                "for an unexpected wallet"
+            )
+
+    guard_discovery_filter_scan(wallet, args)
+
+
 # BLAKE node
+#
+# BLAKE deliberately has no generic bitcoin-cli fallback. A bitcoin-cli on
+# PATH is overwhelmingly likely to be Bitcoin Core, and silently targeting
+# the wrong chain is worse than refusing to run.
 BLAKE_CLI = os.environ.get(
     "BLAKE_SWAP_BLAKE_CLI",
-    "/home/gary/bitcoin-blake-rc2/build-rc2/bin/bitcoin-cli",
 )
 BLAKE_DATADIR = os.environ.get(
     "BLAKE_SWAP_BLAKE_DATADIR",
-    "/home/gary/blake-swap-regtest",
 )
+
+BLAKE_NETWORK = os.environ.get(
+    "BLAKE_SWAP_BLAKE_NETWORK",
+    "regtest",
+)
+
+if BLAKE_NETWORK not in ("regtest", "main"):
+    raise ChainConfigurationError(
+        "BLAKE_SWAP_BLAKE_NETWORK must be regtest or main"
+    )
 
 BLAKE_RPC_ARGS = tuple(
     shlex.split(
@@ -69,14 +488,30 @@ BLAKE_RPC_ARGS = tuple(
     )
 )
 
+# Network selection must not be overridden by extra RPC arguments.
+NETWORK_FLAGS = ("-regtest", "-testnet", "-testnet4", "-signet", "-main")
+
+if any(
+    arg.split("=", 1)[0] in NETWORK_FLAGS
+    for arg in BLAKE_RPC_ARGS
+):
+    raise ChainConfigurationError(
+        "Do not put network-selection flags in "
+        "BLAKE_SWAP_BLAKE_RPC_ARGS; use "
+        "BLAKE_SWAP_BLAKE_NETWORK instead."
+    )
+
 # Normal Bitcoin Core node
+#
+# Bitcoin may use bitcoin-cli from PATH when no explicit executable is
+# configured. Its datadir is optional: omitting it lets bitcoin-cli use its
+# normal node configuration.
 BTC_CLI = os.environ.get(
     "BLAKE_SWAP_BTC_CLI",
-    "/home/gary/bitcoin-core/build/bin/bitcoin-cli",
+    "bitcoin-cli",
 )
 BTC_DATADIR = os.environ.get(
     "BLAKE_SWAP_BTC_DATADIR",
-    "/home/gary/bitcoin-swap-regtest",
 )
 
 BTC_RPC_ARGS = tuple(
@@ -118,18 +553,183 @@ BTC_WALLET = os.environ.get(
     LOCAL_WALLET,
 )
 
-# BLAKE-side keys
-ALICE_PUB = "03c2b0716765cce0ad45843be950aba370feecd46d127c8888d3c69dd653606356"
-BOB_PUB = "02670525ad0c200edcc985e0523fc8691703e62808a2dc0d493a20b1b18a0dce44"
-
-
 MARKET_DIRECTION_BLAKE_FOR_BTC = "blake-for-btc"
 MARKET_DIRECTION_BTC_FOR_BLAKE = "btc-for-blake"
+
+
+#
+# BLAKE amounts are integers, like Bitcoin amounts, and BLAKE is a
+# Bitcoin fork with the same 8 decimal places. The engine stores, compares
+# and transmits base units, and only renders a decimal string for humans
+# and for the wire. The previous float representation had three
+# representations of one quantity (Python float in memory, a decimal
+# string on the wire, a tolerance-based comparison) that could disagree,
+# and 0.1 has no exact binary form.
+#
+BLAKE_DECIMALS = 8
+BLAKE_BASE_UNITS_PER_COIN = 10 ** BLAKE_DECIMALS
+BLAKE_AMOUNT_QUANTUM = Decimal(1) / Decimal(BLAKE_BASE_UNITS_PER_COIN)
+
+
+def blake_base_units(amount):
+    """
+    Convert a BLAKE amount to integer base units, exactly.
+
+    Accepts a decimal string, an int, a Decimal or a float. Anything
+    finer than 8 decimal places is refused rather than silently rounded:
+    the wire carries a decimal string, and a value the engine cannot
+    represent would be a different amount on the chain than in the
+    message.
+    """
+    if isinstance(amount, bool):
+        raise ValueError("BLAKE amount must be a number, not a boolean")
+
+    try:
+        value = Decimal(str(amount))
+    except (InvalidOperation, ValueError):
+        raise ValueError(
+            f"BLAKE amount {amount!r} is not a decimal number"
+        ) from None
+
+    if not value.is_finite():
+        raise ValueError(f"BLAKE amount {amount!r} must be finite")
+
+    if value <= 0:
+        raise ValueError("BLAKE amount must be positive")
+
+    scaled = value * BLAKE_BASE_UNITS_PER_COIN
+
+    if scaled != scaled.to_integral_value():
+        raise ValueError(
+            f"BLAKE amount {amount!r} is finer than {BLAKE_DECIMALS} "
+            "decimal places, which the protocol cannot represent"
+        )
+
+    return int(scaled)
+
+
+def blake_base_units_from_legacy(amount):
+    """
+    Convert a pre-migration stored amount, which was a float.
+
+    Legacy state was written from a Python float, so it can hold a value
+    like 0.30000000000000004 that has no exact base-unit form. Round to
+    the nearest base unit and report whether that was necessary, so the
+    migration can say what it changed rather than silently discarding
+    value.
+    """
+    value = Decimal(str(amount))
+
+    if not value.is_finite() or value <= 0:
+        raise ValueError(
+            f"legacy BLAKE amount {amount!r} is not a positive finite number"
+        )
+
+    quantized = value.quantize(
+        BLAKE_AMOUNT_QUANTUM,
+        rounding=ROUND_HALF_EVEN,
+    )
+
+    return int(quantized * BLAKE_BASE_UNITS_PER_COIN), quantized != value
+
+
+def btc_sats_from_coin(value):
+    """
+    Exact integer satoshis from a node-reported coin amount.
+
+    The node reports output values as decimal strings already quantised
+    to one satoshi, so this conversion is lossless; anything finer is
+    refused rather than rounded into a different amount.
+    """
+    if isinstance(value, bool):
+        raise ValueError("Bitcoin amount must be a number, not a boolean")
+
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        raise ValueError(
+            f"Bitcoin amount {value!r} is not a decimal number"
+        ) from None
+
+    if not amount.is_finite() or amount < 0:
+        raise ValueError(
+            f"Bitcoin amount {value!r} must be a non-negative finite number"
+        )
+
+    scaled = amount * Decimal(100_000_000)
+
+    if scaled != scaled.to_integral_value():
+        raise ValueError(
+            f"Bitcoin amount {value!r} is finer than one satoshi"
+        )
+
+    return int(scaled)
+
+
+def blake_amount_decimal(base_units):
+    """The exact decimal value of an integer base-unit amount."""
+    return Decimal(int(base_units)) / Decimal(BLAKE_BASE_UNITS_PER_COIN)
+
+
+def swap_blake_base_units(swap):
+    """
+    The canonical base-unit amount of a swap, or of a swap-like object.
+
+    A stored `Swap` always carries `blake_amount_base_units`. Lightweight
+    namespaces built by callers and by tests may carry only the
+    whole-coin `blake_amount`, and the message builders accept either, so
+    the tolerance lives here at the boundary rather than in storage or in
+    every caller.
+    """
+    units = getattr(swap, "blake_amount_base_units", None)
+
+    if units is not None:
+        return int(units)
+
+    return blake_base_units(getattr(swap, "blake_amount"))
+
+
+def format_blake_amount(base_units):
+    """
+    The canonical wire and human rendering of a base-unit amount.
+
+    Always a plain decimal string, never exponent notation, because the
+    wire schema requires a decimal string.
+    """
+    value = blake_amount_decimal(base_units)
+
+    rendered = format(value.normalize(), "f")
+
+    return rendered
+
+
+def market_role_labels(direction):
+    """
+    The protocol role each market role binds, for one market direction.
+
+    `maker` and `taker` are market roles and never move; the protocol
+    roles they bind invert with the direction. Every human-facing view
+    derives its labels here, because the original single-direction
+    implementation hardcoded `blake-for-btc` and therefore mislabelled
+    every `btc-for-blake` negotiation.
+    """
+    if direction == MARKET_DIRECTION_BTC_FOR_BLAKE:
+        return {"maker": "bob", "taker": "alice"}
+
+    if direction == MARKET_DIRECTION_BLAKE_FOR_BTC:
+        return {"maker": "alice", "taker": "bob"}
+
+    return {"maker": "unknown", "taker": "unknown"}
 
 MARKET_DIRECTIONS = {
     MARKET_DIRECTION_BLAKE_FOR_BTC,
     MARKET_DIRECTION_BTC_FOR_BLAKE,
 }
+
+# Tolerated clock skew for a counterparty-signed event whose created_at
+# lies in the future. Applies to every automatic-action freshness test,
+# so an event dated far ahead cannot be treated as permanently "fresh".
+FUTURE_SKEW_SECONDS = 300
 
 
 def market_protocol_roles(direction):
@@ -227,6 +827,44 @@ ALLOWED_TRANSITIONS = {
     State.BLAKE_REFUNDED: set(),
 }
 
+#
+# Backward corrections that ONLY reorganization recovery may perform.
+#
+# ALLOWED_TRANSITIONS models forward protocol progress. A reorganization
+# can prove that an earlier checkpoint is authoritative again, which
+# requires a reverse edge that the forward-only table deliberately does
+# not contain. Those edges are enumerated here as data so they are
+# auditable and testable, instead of living as ad-hoc state assignments.
+#
+REORG_TRANSITIONS = {
+    State.BLAKE_CLAIMED: {
+        State.BTC_CLAIMED,
+    },
+    State.BLAKE_REFUNDED: {
+        State.BTC_REFUNDED,
+    },
+}
+
+
+def apply_reorg_transition(swap, target):
+    """
+    Move durable state backward as part of reorganization recovery.
+
+    Refuses any edge not listed in REORG_TRANSITIONS, so a recovery path
+    cannot invent a transition. Normal forward progress must keep using
+    Swap.transition().
+    """
+    current = State(swap.state)
+    target = State(target)
+
+    if target not in REORG_TRANSITIONS.get(current, set()):
+        raise RuntimeError(
+            "SECURITY FAILURE: reorganization transition "
+            f"{current.value} -> {target.value} is not permitted"
+        )
+
+    swap.state = target.value
+
 
 @dataclass
 class Swap:
@@ -235,9 +873,6 @@ class Swap:
     state: str
 
     created_at: int
-
-    # Alice sells this amount of BLAKE
-    blake_amount: float
 
     # Bob pays this many sats
     btc_sats: int
@@ -248,6 +883,16 @@ class Swap:
     # Absolute block heights for now.
     blake_timeout: int
     btc_timeout: int
+
+    # Alice sells this many BLAKE base units (an integer, exactly like
+    # satoshis).
+    #
+    # This is the canonical stored representation. The `blake_amount`
+    # property below is a derived whole-coin view, kept so display and
+    # coordination code can keep speaking in coins; it cannot drift,
+    # because it is computed from the integer. `None` only exists while a
+    # record written by an older build is being migrated.
+    blake_amount_base_units: int | None = None
 
     # v1.5 timeout-safety metadata.
     # These describe the wall-clock policy used to derive
@@ -263,8 +908,12 @@ class Swap:
     blake_scan_start_height: int | None = None
     btc_scan_start_height: int | None = None
 
+    # Funding transactions.
     blake_funding_txid: str | None = None
+    blake_funding_vout: int | None = None
+    blake_funding_blockhash: str | None = None
 
+    btc_funding_txid: str | None = None
     btc_funding_vout: int | None = None
     btc_funding_blockhash: str | None = None
 
@@ -274,25 +923,89 @@ class Swap:
     btc_alice_pub: str | None = None
     btc_bob_pub: str | None = None
 
+    # Local recovery metadata; never part of Nostr settlement messages.
+    # Older durable records legitimately have no wallet provenance.
+    local_signing_keys: dict | None = None
+
     # Nostr transport identities.
     nostr_alice_pub: str | None = None
     nostr_bob_pub: str | None = None
 
     revealed_secret_hex: str | None = None
 
-    btc_funding_txid: str | None = None
-    blake_funding_vout: int | None = None
-    blake_funding_blockhash: str | None = None 
-
     btc_claim_txid: str | None = None
     btc_claim_blockhash: str | None = None
+
+    # Exact signed Bitcoin claim transaction prepared by Alice.
+    #
+    # This is durable recovery material. If the node loses its
+    # mempool and Alice's wallet is unavailable, the engine can
+    # independently verify and rebroadcast this exact transaction
+    # rather than constructing a competing spend.
+    btc_claim_hex: str | None = None
+
     blake_claim_txid: str | None = None
     blake_claim_blockhash: str | None = None
+
+    # Exact signed BLAKE claim transaction prepared by Bob.
+    #
+    # This is durable recovery material.  If the node loses its
+    # mempool and Bob's wallet is unavailable, the engine can
+    # independently verify and rebroadcast this exact transaction
+    # rather than constructing a competing spend.
+    blake_claim_hex: str | None = None
+
+    # Exact prior BLAKE claim remembered across a reorg rollback.
+    # This is not authoritative settlement state. It exists so a
+    # wallet-rebroadcast of the previously confirmed claim can be
+    # recognized rather than mistaken for an unknown mempool spender.
+    blake_reorg_claim_txid: str | None = None
 
     btc_refund_txid: str | None = None
     blake_refund_txid: str | None = None
     btc_refund_blockhash: str | None = None
     blake_refund_blockhash: str | None = None
+
+    # Exact signed Bitcoin refund transaction prepared by Bob.
+    #
+    # This is durable recovery material. If the node loses its
+    # mempool and Bob's wallet is unavailable, the engine can
+    # independently verify and rebroadcast this exact transaction
+    # rather than constructing a competing spend.
+    btc_refund_hex: str | None = None
+
+    # Exact signed BLAKE refund transaction prepared by Alice.
+    #
+    # This is durable recovery material. If the node loses its
+    # mempool and Alice's wallet is unavailable, the engine can
+    # independently verify and rebroadcast this exact transaction
+    # rather than constructing a competing spend.
+    blake_refund_hex: str | None = None
+
+    # Exact prior BLAKE refund remembered across a reorg rollback.
+    # This is a recovery hint, not authoritative settlement state.
+    blake_reorg_refund_txid: str | None = None
+
+    @property
+    def blake_amount(self):
+        """
+        The BLAKE amount as a whole-coin float, derived from base units.
+
+        Kept so display and coordination code can keep speaking in coins,
+        while the stored and compared value stays an exact integer.
+        """
+        if self.blake_amount_base_units is None:
+            raise ValueError(
+                "swap has no BLAKE amount; the record did not migrate"
+            )
+
+        return float(
+            blake_amount_decimal(self.blake_amount_base_units)
+        )
+
+    @blake_amount.setter
+    def blake_amount(self, value):
+        self.blake_amount_base_units = blake_base_units(value)
 
     def validate(self):
         # secret_hash must always be a 32-byte SHA256 hash
@@ -343,11 +1056,148 @@ class Swap:
                     "Stored secret does not match secret_hash"
                 )
 
-        if self.blake_amount <= 0:
+        # Bob may permanently retain a secret learned from a
+        # Bitcoin claim even if that claim is later reorged out.
+        # Knowledge is not settlement authority, but durable knowledge
+        # must still be structurally valid and bound to this swap's
+        # original hashlock.
+        if self.revealed_secret_hex is not None:
+            try:
+                revealed_secret = bytes.fromhex(
+                    self.revealed_secret_hex
+                )
+            except (TypeError, ValueError):
+                raise ValueError(
+                    "revealed_secret_hex must be valid hex"
+                )
+
+            if len(revealed_secret) != 32:
+                raise ValueError(
+                    "revealed_secret_hex must be 32 bytes"
+                )
+
+            revealed_hash = hashlib.sha256(
+                revealed_secret
+            ).hexdigest()
+
+            if revealed_hash != self.secret_hash:
+                raise ValueError(
+                    "revealed_secret_hex does not match secret_hash"
+                )
+
+        if self.blake_amount_base_units is None:
+            raise ValueError(
+                "BLAKE amount is missing; a stored record must carry "
+                "blake_amount_base_units"
+            )
+
+        if isinstance(self.blake_amount_base_units, bool) or not isinstance(
+            self.blake_amount_base_units, int
+        ):
+            raise ValueError(
+                "blake_amount_base_units must be an integer"
+            )
+
+        if self.blake_amount_base_units <= 0:
             raise ValueError("BLAKE amount must be positive")
 
         if self.btc_sats <= 0:
             raise ValueError("BTC amount must be positive")
+
+        def require_32_byte_hex(field_name, value):
+            if value is None:
+                return
+
+            if not isinstance(value, str):
+                raise ValueError(
+                    f"{field_name} must be 32-byte hex"
+                )
+
+            try:
+                raw = bytes.fromhex(value)
+            except ValueError:
+                raise ValueError(
+                    f"{field_name} must be 32-byte hex"
+                ) from None
+
+            if len(raw) != 32:
+                raise ValueError(
+                    f"{field_name} must be 32-byte hex"
+                )
+
+        for field_name, value in (
+            ("blake_funding_txid", self.blake_funding_txid),
+            ("btc_funding_txid", self.btc_funding_txid),
+            ("btc_claim_txid", self.btc_claim_txid),
+            ("blake_claim_txid", self.blake_claim_txid),
+            ("btc_refund_txid", self.btc_refund_txid),
+            ("blake_refund_txid", self.blake_refund_txid),
+            ("blake_reorg_claim_txid", self.blake_reorg_claim_txid),
+            ("blake_reorg_refund_txid", self.blake_reorg_refund_txid),
+
+            # Block hashes are authoritative chain anchors too.
+            # Never persist or trust a structurally malformed anchor.
+            ("blake_funding_blockhash", self.blake_funding_blockhash),
+            ("btc_funding_blockhash", self.btc_funding_blockhash),
+            ("btc_claim_blockhash", self.btc_claim_blockhash),
+            ("blake_claim_blockhash", self.blake_claim_blockhash),
+            ("btc_refund_blockhash", self.btc_refund_blockhash),
+            ("blake_refund_blockhash", self.blake_refund_blockhash),
+        ):
+            require_32_byte_hex(
+                field_name,
+                value,
+            )
+
+        settlement_hex_fields = (
+            (
+                "btc_claim_hex",
+                self.btc_claim_hex,
+                self.btc_claim_txid,
+            ),
+            (
+                "btc_refund_hex",
+                self.btc_refund_hex,
+                self.btc_refund_txid,
+            ),
+            (
+                "blake_claim_hex",
+                self.blake_claim_hex,
+                (
+                    self.blake_claim_txid
+                    or self.blake_reorg_claim_txid
+                ),
+            ),
+            (
+                "blake_refund_hex",
+                self.blake_refund_hex,
+                (
+                    self.blake_refund_txid
+                    or self.blake_reorg_refund_txid
+                ),
+            ),
+        )
+
+        for field_name, tx_hex, identity_anchor in settlement_hex_fields:
+            if tx_hex is None:
+                continue
+
+            if not identity_anchor:
+                raise ValueError(
+                    f"{field_name} requires a settlement txid identity anchor"
+                )
+
+            if not isinstance(tx_hex, str) or not tx_hex:
+                raise ValueError(
+                    f"{field_name} must be valid hex"
+                )
+
+            try:
+                bytes.fromhex(tx_hex)
+            except ValueError:
+                raise ValueError(
+                    f"{field_name} must be valid hex"
+                ) from None
 
     def transition(self, new_state):
         current = State(self.state)
@@ -396,6 +1246,187 @@ def swap_id_is_locally_retired(swap_id):
     return archived_swap_path(swap_id).exists()
 
 
+def fsync_directory_best_effort(directory):
+    """
+    Persist a directory entry update, where the platform allows it.
+
+    os.replace() is atomic with respect to concurrent readers, but the
+    rename itself is only durable once the containing directory is
+    fsynced. Some filesystems and platforms do not support fsync on a
+    directory; a failure there says nothing about whether the data
+    write succeeded, so it is deliberately not fatal.
+    """
+    try:
+        dir_fd = os.open(
+            directory,
+            os.O_RDONLY,
+        )
+    except OSError:
+        return
+
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
+def atomic_write_bytes(
+    path,
+    payload,
+    *,
+    mode=None,
+    fsync_directory=False,
+):
+    """
+    Replace `path` with `payload` so a crash never leaves it truncated.
+
+    The bytes go to a sibling temp file which is flushed and fsynced
+    before an atomic os.replace() publishes it. Any reader therefore
+    sees either the complete previous contents or the complete new
+    contents, never a prefix of either, and never a mix.
+
+    `mode` is applied to the temp file before publication, so the
+    published file is never briefly more permissive than the caller
+    asked for.
+
+    `fsync_directory` additionally persists the rename. Without it the
+    directory entry update can be lost by a power failure even though
+    the file contents reached the disk, so durable protocol state asks
+    for it and disposable caches do not.
+    """
+    path = Path(path)
+
+    tmp_path = path.with_name(
+        path.name + ".tmp"
+    )
+
+    with open(tmp_path, "wb") as f:
+        f.write(payload)
+        f.flush()
+        os.fsync(f.fileno())
+
+    if mode is not None:
+        os.chmod(
+            tmp_path,
+            mode,
+        )
+
+    os.replace(
+        tmp_path,
+        path,
+    )
+
+    if fsync_directory:
+        fsync_directory_best_effort(
+            path.parent
+        )
+
+    return path
+
+
+def atomic_write_text(path, text, **kwargs):
+    return atomic_write_bytes(
+        path,
+        text.encode("utf-8"),
+        **kwargs,
+    )
+
+
+def atomic_write_json(
+    path,
+    data,
+    *,
+    indent=2,
+    compact=False,
+    mode=None,
+    fsync_directory=False,
+):
+    """
+    Write one JSON document atomically.
+
+    `compact` selects the single-line form used for network event
+    caches; the default is the indented, key-sorted form used for local
+    protocol state. The trailing newline is unconditional, so a
+    text-mode diff of two state files is well behaved.
+    """
+    if compact:
+        text = json.dumps(
+            data,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    else:
+        text = json.dumps(
+            data,
+            indent=indent,
+            sort_keys=True,
+        )
+
+    return atomic_write_text(
+        path,
+        text + "\n",
+        mode=mode,
+        fsync_directory=fsync_directory,
+    )
+
+
+def is_swap_id(value):
+    """
+    Whether `value` is a canonical swap ID.
+
+    The rule itself lives in `swap_wire`, which owns the externally
+    visible schema, and is reused rather than restated here: a local scan
+    that accepted a name the wire rejects would load a record that can
+    never be named in a message.
+    """
+    return (
+        isinstance(value, str)
+        and swap_wire.SWAP_ID_RE.fullmatch(value) is not None
+    )
+
+
+def local_swap_paths(directory=None):
+    """
+    Every canonical swap record in one state directory, sorted by name.
+
+    A file whose name is not a canonical swap ID is not a swap record.
+    The state root is a directory the operator also uses for other
+    things, and a scan that tried to load those would report them as
+    corrupt swaps.
+    """
+    root = BASE_SWAP_DIR if directory is None else directory
+
+    return [
+        path
+        for path in sorted(root.glob("*.json"))
+        if is_swap_id(path.stem)
+    ]
+
+
+def load_local_swap(path):
+    """
+    Load one canonical local swap record, or None when it is unreadable.
+
+    Scans use this rather than `load_swap` because a record that cannot
+    be read is not a reason to abort a dashboard or a work queue. The
+    failure is still reported where it matters: `command_resume_all`
+    reads the raw JSON itself and puts every unreadable record in its
+    attention list instead of skipping it.
+    """
+    try:
+        return load_swap(
+            Path(path).stem,
+            role=os.environ.get(
+                "BLAKE_SWAP_ROLE",
+                "alice",
+            ),
+        )
+    except Exception:
+        return None
+
+
 def save_swap(swap, role="alice"):
     directory = role_dir(role)
 
@@ -411,41 +1442,73 @@ def save_swap(swap, role="alice"):
         role,
     )
 
-    # Crash-safe state replacement:
-    # write complete JSON to a sibling temp file, fsync it,
-    # then atomically replace the canonical state file.
-    tmp_path = path.with_name(
-        path.name + ".tmp"
+    #
+    # Crash-safe state replacement. The swap file is the protocol's
+    # authoritative local record, so the rename itself must be durable,
+    # not merely the file contents.
+    #
+    return atomic_write_json(
+        path,
+        asdict(swap),
+        fsync_directory=True,
     )
 
-    with open(tmp_path, "w") as f:
-        json.dump(
-            asdict(swap),
-            f,
-            indent=2,
-            sort_keys=True,
-        )
-        f.write("\n")
-        f.flush()
-        os.fsync(f.fileno())
 
-    os.replace(tmp_path, path)
+def migrate_swap_record(data):
+    """
+    Bring one stored swap record up to the current on-disk shape.
 
-    # Persist the directory entry update as well.
-    try:
-        dir_fd = os.open(
-            directory,
-            os.O_RDONLY,
-        )
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    except OSError:
-        # Some filesystems/platforms do not support directory fsync.
-        pass
+    The only migration so far is BLAKE amounts: records written before
+    the change carry `blake_amount` as a JSON number (a Python float),
+    and records written after it carry `blake_amount_base_units` as an
+    integer. A legacy value is converted exactly where that is possible;
+    where the float cannot be represented in base units at all it is
+    rounded to the nearest one and the change is reported, because
+    silently discarding value would be worse than saying so.
 
-    return path
+    Reading is non-destructive: the file is rewritten in the new shape
+    the next time anything saves it, so a record can be inspected with an
+    older build in the meantime.
+    """
+    migrated = dict(data)
+
+    legacy = migrated.pop("blake_amount", None)
+
+    if migrated.get("blake_amount_base_units") is not None:
+        if legacy is not None:
+            #
+            # Both present: the integer is canonical, but a disagreement
+            # means the record was hand-edited or half-written. Trust the
+            # integer, and say so rather than picking silently.
+            #
+            try:
+                expected = blake_base_units(legacy)
+            except ValueError:
+                expected = None
+
+            if expected is not None and expected != int(
+                migrated["blake_amount_base_units"]
+            ):
+                print(
+                    "WARNING: stored blake_amount disagrees with "
+                    "blake_amount_base_units; using the integer",
+                    file=sys.stderr,
+                )
+    elif legacy is not None:
+        base_units, rounded = blake_base_units_from_legacy(legacy)
+
+        migrated["blake_amount_base_units"] = base_units
+
+        if rounded:
+            print(
+                "WARNING: migrated legacy BLAKE amount "
+                f"{legacy!r} to {base_units} base units "
+                f"({format_blake_amount(base_units)} BLAKE), which is "
+                "the nearest representable value",
+                file=sys.stderr,
+            )
+
+    return migrated
 
 
 def load_swap(swap_id, role="alice"):
@@ -462,7 +1525,7 @@ def load_swap(swap_id, role="alice"):
     with open(path) as f:
         data = json.load(f)
 
-    swap = Swap(**data)
+    swap = Swap(**migrate_swap_record(data))
     swap.validate()
 
     return swap
@@ -517,7 +1580,7 @@ def make_swap(
 
         created_at=int(time.time()),
 
-        blake_amount=blake_amount,
+        blake_amount_base_units=blake_base_units(blake_amount),
         btc_sats=btc_sats,
 
         secret_hex=secret.hex(),
@@ -567,11 +1630,28 @@ def print_swap(swap):
     print("--------")
     print("BTC timeout:   ", swap.btc_timeout)
     print("BLAKE timeout: ", swap.blake_timeout)
-    print(
-        "safety gap:    ",
-        swap.blake_timeout - swap.btc_timeout,
-        "blocks",
-    )
+
+    #
+    # Deliberately do NOT print a difference between the two CLTV
+    # heights. They are absolute heights on independent blockchains and
+    # have no ordering relationship; see
+    # swap_timeout_policy.validate_timeout_plan. The v1.5 policy records
+    # the safety margins as wall-clock seconds, which is the only
+    # meaningful comparison.
+    #
+    if swap.timeout_policy_version == "1.5":
+        print(
+            "BTC window:    ",
+            f"{swap.btc_timeout_window_seconds or 0} s",
+        )
+        print(
+            "Bob recovery:  ",
+            f"{swap.bob_recovery_seconds or 0} s",
+        )
+        print(
+            "BLAKE window:  ",
+            f"{swap.blake_timeout_window_seconds or 0} s",
+        )
 
     print()
     print("TRANSACTIONS")
@@ -593,11 +1673,561 @@ def print_swap(swap):
         swap.blake_claim_txid or "-"
     )
 
+def rpc_timeout_seconds():
+    """
+    Chain RPC timeout, in seconds.
+
+    A hung node must not hang the engine forever. Override with
+    BLAKE_SWAP_RPC_TIMEOUT_SECONDS.
+    """
+    raw = os.environ.get(
+        "BLAKE_SWAP_RPC_TIMEOUT_SECONDS",
+        "120",
+    )
+
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise RuntimeError(
+            "BLAKE_SWAP_RPC_TIMEOUT_SECONDS must be a number"
+        ) from None
+
+    if value <= 0:
+        raise RuntimeError(
+            "BLAKE_SWAP_RPC_TIMEOUT_SECONDS must be positive"
+        )
+
+    return value
+
+
+def funding_scan_override_enabled():
+    """
+    Whether an unanchored (genesis) funding scan is permitted.
+
+    Off by default: a missing anchor means the scan cannot be bounded,
+    and an unbounded historical scan is an operational hazard rather
+    than a recovery feature. Opt in with
+    BLAKE_SWAP_ALLOW_UNANCHORED_FUNDING_SCAN=1 for a legacy state.
+    """
+    raw = os.environ.get(
+        "BLAKE_SWAP_ALLOW_UNANCHORED_FUNDING_SCAN",
+        "",
+    ).strip().lower()
+
+    return raw in {"1", "true", "yes", "on"}
+
+
+def funding_scan_max_blocks():
+    """
+    Maximum number of blocks a single funding scan may cover.
+
+    Anchors are recorded when a swap is created, so a scan far larger
+    than the swap's age means the anchor is wrong, not that the swap is
+    long-lived. Override with BLAKE_SWAP_MAX_FUNDING_SCAN_BLOCKS.
+    """
+    raw = os.environ.get(
+        "BLAKE_SWAP_MAX_FUNDING_SCAN_BLOCKS",
+        "100000",
+    )
+
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise RuntimeError(
+            "BLAKE_SWAP_MAX_FUNDING_SCAN_BLOCKS must be an integer"
+        ) from None
+
+    if value < 1:
+        raise RuntimeError(
+            "BLAKE_SWAP_MAX_FUNDING_SCAN_BLOCKS must be positive"
+        )
+
+    return value
+
+
+#
+# Linux caps a single argv element at MAX_ARG_STRLEN (32 pages, 128 KiB
+# on x86-64). Any argument kept below this bound is safe in argv; above
+# it, the kernel refuses to exec at all with E2BIG. Transaction hex is
+# the only argument here that can grow without bound: a wallet that has
+# to consolidate a few hundred inputs produces a funding transaction
+# whose hex alone exceeds the cap.
+#
+ARGV_SAFE_LENGTH = 100_000
+
+
+#
+# RPC methods that may be retried automatically after a timeout or a
+# transient connection failure.
+#
+# This is an allowlist, and that direction is the whole safety argument: a
+# method nobody has classified gets no retry, which is the behaviour the
+# engine had before retries existed. A denylist would do the opposite --
+# a new mutating call would silently become retryable, and a repeated
+# `sendtoaddress` funds a swap twice.
+#
+# Everything here is either a pure read of chain or wallet state, or a
+# deterministic local transformation of data the caller already has.
+#
+RETRYABLE_RPC_METHODS = frozenset({
+    # Chain reads.
+    "getblockcount",
+    "getblockhash",
+    "getblock",
+    "getrawtransaction",
+    "gettxout",
+    "getmempoolentry",
+    "getmempoolinfo",
+    # Fee, descriptor and address queries.
+    "estimatesmartfee",
+    "getdescriptorinfo",
+    "deriveaddresses",
+    "getaddressinfo",
+    # Wallet reads.
+    "gettransaction",
+    "getbalances",
+    "getwalletinfo",
+    "listwallets",
+    "listtransactions",
+    "listunspent",
+    "listdescriptors",
+    # Pure construction and decoding: no node state is involved.
+    "decoderawtransaction",
+    "createrawtransaction",
+    "converttopsbt",
+    "finalizepsbt",
+    "utxoupdatepsbt",
+    # Deterministic local signing of a PSBT that was already given to us.
+    "walletprocesspsbt",
+})
+
+
+#
+# errnos that mean "the node was not reachable right now" rather than "the
+# call cannot work". ENOENT and E2BIG are deliberately absent: retrying a
+# missing binary or an over-long argument list only wastes the operator's
+# time.
+#
+TRANSIENT_ERRNOS = frozenset(
+    errno
+    for errno in (
+        getattr(errno, name, None)
+        for name in (
+            "ECONNREFUSED",
+            "ECONNRESET",
+            "EHOSTUNREACH",
+            "ENETUNREACH",
+            "ETIMEDOUT",
+            "EPIPE",
+            "EAGAIN",
+        )
+    )
+    if errno is not None
+)
+
+
+def rpc_max_attempts():
+    """
+    How many times one read-only RPC may be attempted.
+
+    Default 3 (the first attempt plus two retries). 1 disables retries
+    without disabling the timeout. Override with
+    BLAKE_SWAP_RPC_MAX_ATTEMPTS.
+    """
+    raw = os.environ.get(
+        "BLAKE_SWAP_RPC_MAX_ATTEMPTS",
+        "3",
+    ).strip()
+
+    try:
+        value = int(raw)
+    except ValueError:
+        raise RuntimeError(
+            "BLAKE_SWAP_RPC_MAX_ATTEMPTS must be an integer"
+        ) from None
+
+    if value < 1:
+        raise RuntimeError(
+            "BLAKE_SWAP_RPC_MAX_ATTEMPTS must be at least 1"
+        )
+
+    return value
+
+
+def rpc_retry_backoff_seconds():
+    """
+    The delay before the second attempt, doubled for each one after it.
+
+    Override with BLAKE_SWAP_RPC_RETRY_BACKOFF_SECONDS; 0 retries
+    immediately. Bounded by BLAKE_SWAP_RPC_MAX_RETRY_BACKOFF_SECONDS
+    (default 30) so a large base cannot turn into an unbounded sleep.
+    """
+    raw = os.environ.get(
+        "BLAKE_SWAP_RPC_RETRY_BACKOFF_SECONDS",
+        "1.0",
+    ).strip()
+
+    try:
+        value = float(raw)
+    except ValueError:
+        raise RuntimeError(
+            "BLAKE_SWAP_RPC_RETRY_BACKOFF_SECONDS must be a number"
+        ) from None
+
+    if value < 0:
+        raise RuntimeError(
+            "BLAKE_SWAP_RPC_RETRY_BACKOFF_SECONDS must not be negative"
+        )
+
+    cap = 30.0
+
+    raw_cap = os.environ.get(
+        "BLAKE_SWAP_RPC_MAX_RETRY_BACKOFF_SECONDS",
+        str(cap),
+    ).strip()
+
+    try:
+        cap = float(raw_cap)
+    except ValueError:
+        raise RuntimeError(
+            "BLAKE_SWAP_RPC_MAX_RETRY_BACKOFF_SECONDS must be a number"
+        ) from None
+
+    if cap < 0:
+        raise RuntimeError(
+            "BLAKE_SWAP_RPC_MAX_RETRY_BACKOFF_SECONDS must not be negative"
+        )
+
+    return min(value, cap)
+
+
+def rpc_method_is_retryable(method):
+    """
+    Whether `method` may be retried automatically.
+
+    Unknown or unclassified methods are not retryable. See
+    RETRYABLE_RPC_METHODS for why the allowlist points that way.
+    """
+    return isinstance(method, str) and method in RETRYABLE_RPC_METHODS
+
+
+def _transient_os_error(e):
+    """Whether an OSError is the kind a retry could survive."""
+    return getattr(e, "errno", None) in TRANSIENT_ERRNOS
+
+
+def run_chain_cli(label, cmd, stdin_text=None, method=None):
+    """
+    Run one chain RPC command and decode its JSON result.
+
+    ``stdin_text``, when given, is fed to the CLI's standard input. That
+    is how oversized arguments are delivered: bitcoin-cli's ``-stdin``
+    mode reads the command and its arguments from stdin, so the value
+    never touches argv.
+
+    ``method`` names the RPC being called, and decides whether a timeout
+    or a transient connection failure is retried. Only methods in
+    RETRYABLE_RPC_METHODS are; a call that can change state is reported
+    instead, because after a timeout the engine cannot know whether the
+    node acted. The engine is written so that re-running is what resolves
+    that: funding records a durable intent first, and recovery finds a
+    broadcast that did happen.
+
+    Fails closed with a named diagnostic when the node does not answer in
+    time, rather than blocking indefinitely.
+    """
+    timeout = rpc_timeout_seconds()
+
+    retryable = rpc_method_is_retryable(method)
+    attempts = rpc_max_attempts() if retryable else 1
+
+    last_error = None
+
+    for attempt in range(1, attempts + 1):
+        try:
+            p = subprocess.run(
+                cmd,
+                text=True,
+                capture_output=True,
+                timeout=timeout,
+                input=stdin_text,
+            )
+        except subprocess.TimeoutExpired as e:
+            last_error = e
+
+            if attempt < attempts:
+                delay = rpc_retry_backoff_seconds() * (2 ** (attempt - 1))
+
+                print(
+                    f"{label} RPC timed out after {timeout:g}s; "
+                    f"retrying in {delay:g}s "
+                    f"(attempt {attempt + 1}/{attempts}): {method or cmd[0]}"
+                )
+
+                time.sleep(delay)
+                continue
+
+            raise RuntimeError(
+                f"{label} RPC timed out after {timeout:g}s "
+                f"(BLAKE_SWAP_RPC_TIMEOUT_SECONDS) on attempt "
+                f"{attempt}/{attempts}: {cmd[0]} {method or ''}".strip()
+                + (
+                    ""
+                    if retryable
+                    else ". This call can change state, so it is NOT "
+                    "retried: the node may or may not have acted. Check "
+                    "the node, then re-run the command -- a durable "
+                    "funding intent and funding recovery resolve a "
+                    "broadcast that did happen."
+                )
+            ) from e
+        except OSError as e:
+            last_error = e
+
+            if _transient_os_error(e) and attempt < attempts:
+                delay = rpc_retry_backoff_seconds() * (2 ** (attempt - 1))
+
+                print(
+                    f"{label} RPC could not reach the node ({e}); "
+                    f"retrying in {delay:g}s "
+                    f"(attempt {attempt + 1}/{attempts}): {method or cmd[0]}"
+                )
+
+                time.sleep(delay)
+                continue
+
+            #
+            # E2BIG (argument list too long) and ENOENT both surface here.
+            # A raw OSError from deep inside subprocess is not a useful
+            # diagnostic for an operator, and the caller's `except
+            # Exception` guards would swallow it into a generic failure.
+            #
+            raise RuntimeError(
+                f"{label} RPC could not be executed: {e}"
+            ) from e
+
+        if p.returncode != 0:
+            raise RuntimeError(p.stderr.strip())
+
+        out = p.stdout.strip()
+
+        try:
+            return json.loads(out)
+        except json.JSONDecodeError:
+            pass
+
+        #
+        # A node can put a warning in front of its JSON. Most warnings go
+        # to stderr, but not all of them, and the wording and destination
+        # are not stable across Bitcoin Core and Knots versions. Decoding
+        # from the first structural character keeps a warning-prefixed
+        # reply from being handed to a caller as a string when it expects
+        # an object.
+        #
+        start = _first_json_offset(out)
+
+        if start is not None:
+            try:
+                value, _end = json.JSONDecoder().raw_decode(out, start)
+            except ValueError:
+                pass
+            else:
+                return value
+
+        return out
+
+    raise RuntimeError(
+        f"{label} RPC failed with no attempt recorded: {last_error}"
+    )
+
+
+def _first_json_offset(text):
+    """
+    Offset of the first `{` or `[` in `text`, or None.
+
+    Used to find a JSON document that follows a node warning. A bare
+    number or quoted string cannot be found this way, and does not need to
+    be: `json.loads` already handles those.
+    """
+    offsets = [
+        offset
+        for offset in (text.find("{"), text.find("["))
+        if offset >= 0
+    ]
+
+    return min(offsets) if offsets else None
+
+
+def _rpc_argument(x):
+    """
+    Render one Python value as a bitcoin-cli argument.
+
+    The engine passes Python booleans for the JSON booleans the RPC
+    expects, and ``str(True)`` is not ``"true"``. Lists and dicts are the
+    same problem in a different shape: several RPCs take a JSON array or
+    object, and ``str([{"desc": ...}])`` is not JSON, so a structured
+    argument is encoded rather than repr'd. The node rejects the repr with
+    "Error parsing JSON", which is a confusing way to learn this.
+    """
+    if x is True:
+        return "true"
+    if x is False:
+        return "false"
+    if isinstance(x, (list, dict)):
+        return json.dumps(x)
+    return str(x)
+
+
+def guard_discovery_filter_scan(wallet, args):
+    """Allow bounded basic-filter searches, not arbitrary scan control."""
+    if not args or args[0] != "scanblocks":
+        return
+
+    if (
+        wallet is not None
+        or len(args) != 6
+        or args[1] != "start"
+        or args[5] != "basic"
+        or type(args[3]) is not int
+        or type(args[4]) is not int
+        or not 0 <= args[3] <= args[4]
+        or args[4] - args[3] + 1 > funding_scan_max_blocks()
+    ):
+        raise ChainConfigurationError(
+            "Discovery RPC firewall refused scanblocks arguments"
+        )
+
+    try:
+        descriptors = (
+            json.loads(args[2])
+            if isinstance(args[2], str)
+            else args[2]
+        )
+    except (TypeError, ValueError):
+        raise ChainConfigurationError(
+            "Discovery RPC firewall refused scan descriptor"
+        ) from None
+
+    if (
+        not isinstance(descriptors, list)
+        or len(descriptors) != 1
+        or not isinstance(descriptors[0], str)
+        or not descriptors[0].startswith("addr(")
+        or not descriptors[0].endswith(")")
+        or not descriptors[0][5:-1].isalnum()
+    ):
+        raise ChainConfigurationError(
+            "Discovery RPC firewall requires one address descriptor"
+        )
+
+
+def _call_chain_cli(label, base_cmd, wallet, args):
+    """
+    Invoke a chain CLI, choosing argv or stdin transport automatically.
+
+    The two are interchangeable to the node: ``-stdin`` reads the same
+    command and arguments from standard input, one per line. Choosing
+    per call keeps every RPC call site unchanged and keeps huge
+    transaction hexes out of argv.
+    """
+    if _MAINNET_NEGOTIATION_COMMAND is not None:
+        guard_mainnet_negotiation_rpc(
+            label, wallet, args
+        )
+
+    if _MAINNET_PUBLICATION_COMMAND is not None:
+        method = args[0] if args else None
+
+        if (
+            _MAINNET_PUBLICATION_COMMAND
+                != "publish-market-offer"
+            or label != "Bitcoin"
+            or wallet is not None
+            or method not in MAINNET_PUBLICATION_RPC_METHODS
+        ):
+            raise ChainConfigurationError(
+                f"Publication RPC firewall blocked {method!r}"
+            )
+
+    if _MAINNET_DASHBOARD_ACTIVE:
+        method = args[0] if args else None
+
+        if method not in MAINNET_DASHBOARD_RPC_METHODS:
+            raise ChainConfigurationError(
+                f"Dashboard RPC firewall blocked {method!r}"
+            )
+
+    if _MAINNET_DISCOVERY_ACTIVE:
+        method = args[0] if args else None
+        if method not in MAINNET_DISCOVERY_RPC_METHODS:
+            raise ChainConfigurationError(
+                "Mainnet discovery RPC firewall blocked "
+                f"{method!r}"
+            )
+
+    if _MAINNET_DASHBOARD_ACTIVE or _MAINNET_DISCOVERY_ACTIVE:
+        guard_discovery_filter_scan(wallet, args)
+
+    if _MAINNET_SETTLEMENT_ACTIVE:
+        guard_mainnet_settlement_rpc(label, wallet, args)
+
+    rendered = [_rpc_argument(x) for x in args]
+
+    cmd = list(base_cmd)
+
+    if wallet:
+        cmd.append(f"-rpcwallet={wallet}")
+
+    oversized = any(len(value) > ARGV_SAFE_LENGTH for value in rendered)
+
+    if oversized:
+        cmd.append("-stdin")
+
+        return run_chain_cli(
+            label,
+            cmd,
+            stdin_text="\n".join(rendered) + "\n",
+            method=args[0] if args else None,
+        )
+
+    cmd.extend(rendered)
+
+    return run_chain_cli(
+        label,
+        cmd,
+        method=args[0] if args else None,
+    )
+
+
+def require_chain_cli(label, cli, env_name):
+    """
+    Return a configured chain CLI executable or fail with an operator-facing
+    diagnostic.
+
+    This is deliberately evaluated only when a command actually touches a
+    chain. Node-free commands such as --help and list remain usable in a
+    freshly installed package.
+    """
+    if cli:
+        return cli
+
+    raise ChainConfigurationError(
+        f"{label} node CLI is not configured. "
+        f"Set {env_name} to the correct bitcoin-cli executable."
+    )
+
+
 def blake_cli(*args, wallet=None):
     cmd = [
-        BLAKE_CLI,
-        "-regtest",
+        require_chain_cli(
+            "BLAKE",
+            BLAKE_CLI,
+            "BLAKE_SWAP_BLAKE_CLI",
+        ),
     ]
+
+    if BLAKE_NETWORK == "regtest":
+        cmd.append("-regtest")
 
     if BLAKE_DATADIR:
         cmd.append(
@@ -606,37 +2236,15 @@ def blake_cli(*args, wallet=None):
 
     cmd.extend(BLAKE_RPC_ARGS)
 
-    if wallet:
-        cmd.append(f"-rpcwallet={wallet}")
-
-    def rpc_arg(x):
-        if x is True:
-            return "true"
-        if x is False:
-            return "false"
-        return str(x)
-
-    cmd.extend(rpc_arg(x) for x in args)
-
-    p = subprocess.run(
-        cmd,
-        text=True,
-        capture_output=True,
-    )
-
-    if p.returncode != 0:
-        raise RuntimeError(p.stderr.strip())
-
-    out = p.stdout.strip()
-
-    try:
-        return json.loads(out)
-    except json.JSONDecodeError:
-        return out
+    return _call_chain_cli("BLAKE", cmd, wallet, args)
 
 def btc_cli(*args, wallet=None):
     cmd = [
-        BTC_CLI,
+        require_chain_cli(
+            "Bitcoin",
+            BTC_CLI,
+            "BLAKE_SWAP_BTC_CLI",
+        ),
     ]
 
     if BTC_DATADIR:
@@ -646,33 +2254,381 @@ def btc_cli(*args, wallet=None):
 
     cmd.extend(BTC_RPC_ARGS)
 
-    if wallet:
-        cmd.append(f"-rpcwallet={wallet}")
+    return _call_chain_cli("Bitcoin", cmd, wallet, args)
 
-    def rpc_arg(x):
-        if x is True:
-            return "true"
-        if x is False:
-            return "false"
-        return str(x)
+def chain_dispatch(chain):
+    """
+    Everything the engine needs that differs between the two HTLC chains.
 
-    cmd.extend(rpc_arg(x) for x in args)
+    The chains differ only in prefix, entry point, contract builder and
+    verifier, so this is derived rather than repeated as a pair of if/elif
+    branches at every call site: a per-chain fact added here cannot be
+    wired up for one chain and forgotten for the other.
 
-    p = subprocess.run(
-        cmd,
-        text=True,
-        capture_output=True,
+    Returns a dict with `name`, `cli`, `wallet`, `tx_field`, `vout_field`,
+    `block_field`, `verifier`, `descriptor` and `derive_address`.
+    Function references are resolved at call time rather than stored in a
+    module-level table, so replacing `blake_cli`/`btc_cli` on the module
+    keeps working: the transport and fail-closed suites rely on exactly
+    that.
+    """
+    if chain == "btc":
+        return {
+            "name": "Bitcoin",
+            "cli": btc_cli,
+            "wallet": BTC_WALLET,
+            "tx_field": "btc_funding_txid",
+            "vout_field": "btc_funding_vout",
+            "block_field": "btc_funding_blockhash",
+            "verifier": verify_btc_contract,
+            "descriptor": get_btc_contract_descriptor,
+            "derive_address": derive_btc_contract_address,
+        }
+
+    if chain == "blake":
+        return {
+            "name": "BLAKE",
+            "cli": blake_cli,
+            "wallet": BLAKE_WALLET,
+            "tx_field": "blake_funding_txid",
+            "vout_field": "blake_funding_vout",
+            "block_field": "blake_funding_blockhash",
+            "verifier": verify_blake_contract,
+            "descriptor": get_blake_contract_descriptor,
+            "derive_address": derive_blake_contract_address,
+        }
+
+    raise ValueError(f"Unknown HTLC chain: {chain}")
+
+
+def htlc_descriptor_body(swap, chain, private_keys=None):
+    """
+    The swap's HTLC descriptor, optionally carrying private keys.
+
+    Both branches are of the form:
+
+        wsh(or_i(and_v(v:pk(CLAIMER),sha256(H)),
+                 and_v(v:after(T),pk(REFUNDER))))
+
+    `private_keys` maps a compressed public key to the WIF (or extended
+    private key) that controls it, so a participant can build the
+    descriptor *their* wallet can sign with while the counterparty's key
+    stays public.
+
+    Substituting a key changes the descriptor string, and therefore its
+    checksum: `getdescriptorinfo` must be run again on the substituted
+    form. That is why this returns the body rather than a checksummed
+    descriptor.
+
+    The engine funds whatever the node compiles from this body, so the
+    body is the single source of truth for the HTLC's script.
+    """
+
+    keys = private_keys or {}
+
+    def render(pubkey):
+        return keys.get(pubkey, pubkey)
+
+    if chain == "blake":
+        return (
+            "wsh(or_i("
+            f"and_v(v:pk({render(swap.blake_bob_pub)}),"
+            f"sha256({swap.secret_hash})),"
+            f"and_v(v:after({swap.blake_timeout}),"
+            f"pk({render(swap.blake_alice_pub)}))"
+            "))"
+        )
+
+    if chain == "btc":
+        return (
+            "wsh(or_i("
+            f"and_v(v:pk({render(swap.btc_alice_pub)}),"
+            f"sha256({swap.secret_hash})),"
+            f"and_v(v:after({swap.btc_timeout}),"
+            f"pk({render(swap.btc_bob_pub)}))"
+            "))"
+        )
+
+    raise ValueError(f"Unknown HTLC chain: {chain}")
+
+
+def descriptor_checksum(body, cli):
+    """The 8-character checksum `importdescriptors` requires."""
+
+    info = cli(
+        "getdescriptorinfo",
+        body,
     )
 
-    if p.returncode != 0:
-        raise RuntimeError(p.stderr.strip())
+    checksum = info.get("checksum")
 
-    out = p.stdout.strip()
+    if not checksum:
+        raise RuntimeError(
+            "the node returned no descriptor checksum for the HTLC"
+        )
+
+    return checksum
+
+
+def htlc_contract(swap, chain):
+    """
+    The node's canonical public descriptor for this swap's HTLC, with its
+    derived address.
+
+    The descriptor comes back from `getdescriptorinfo` already
+    checksummed, which is the form `importdescriptors` requires and the
+    reason a caller must not checksum it again.
+    """
+    fields = chain_dispatch(chain)
+
+    descriptor = fields["descriptor"](swap)
+
+    return descriptor, fields["derive_address"](descriptor)
+
+
+def watch_only_wallet_name(chain):
+    """
+    The dedicated wallet that holds this participant's watch-only HTLCs.
+
+    A wallet of its own rather than the participant's, for the two reasons
+    Core enforces: a wallet with private keys enabled refuses to import a
+    watch-only descriptor at all ("Cannot import descriptor without
+    private keys to a wallet with private keys enabled"), and the
+    participant wallet's keys are exactly what a key loss destroys -- a
+    watch-only copy kept inside it would be lost with them.
+
+    The name is per chain but the wallet is per node, because the two
+    chains are separate datadirs: a default of `<wallet>-watch` on each
+    node is two wallets, not one.
+
+    Override with BLAKE_SWAP_BLAKE_WATCH_WALLET / BLAKE_SWAP_BTC_WATCH_WALLET.
+    """
+    if chain == "btc":
+        return os.environ.get(
+            "BLAKE_SWAP_BTC_WATCH_WALLET",
+            f"{BTC_WALLET}-watch",
+        )
+
+    if chain == "blake":
+        return os.environ.get(
+            "BLAKE_SWAP_BLAKE_WATCH_WALLET",
+            f"{BLAKE_WALLET}-watch",
+        )
+
+    raise ValueError(f"Unknown HTLC chain: {chain}")
+
+
+def ensure_watch_only_wallet(chain):
+    """
+    Return `(cli, wallet)` for the watch-only wallet, creating it if needed.
+
+    `disable_private_keys` and `blank` are the arguments that matter: the
+    wallet holds no key of its own and generates none, so it can never be
+    confused with the signing wallet, and importing the public HTLC
+    descriptor is the only way it learns about an output.
+    """
+    cli = chain_dispatch(chain)["cli"]
+
+    wallet = watch_only_wallet_name(chain)
+
+    loaded = cli("listwallets")
+
+    if isinstance(loaded, list) and wallet in loaded:
+        return cli, wallet
 
     try:
-        return json.loads(out)
-    except json.JSONDecodeError:
-        return out
+        cli("loadwallet", wallet)
+    except Exception:
+        cli(
+            "createwallet",
+            wallet,
+            True,     # disable_private_keys
+            True,     # blank
+            "",       # passphrase
+            False,    # avoid_reuse
+            True,     # descriptors
+        )
+
+    return cli, wallet
+
+
+def import_watch_only_htlc(swap, chain):
+    """
+    Import this swap's public HTLC descriptor into the watch-only wallet.
+
+    Idempotent: the descriptor is a pure function of the swap terms, so a
+    second call imports an identical string and the node reports that as a
+    warning rather than an error.
+
+    `timestamp` is `"now"` on purpose. The descriptor is imported before
+    the HTLC is funded, and a rescan of the whole chain to find an output
+    that does not exist yet would be wasted work. The point of the import
+    is that the output is *solvable* the moment it appears, which does not
+    need the wallet to have seen the chain before.
+
+    Returns a status dict rather than raising: the caller decides whether
+    a node that cannot keep a watch-only wallet should stop a funding
+    operation.
+    """
+    status = {
+        "chain": chain,
+        "descriptor": None,
+        "address": None,
+        "wallet": None,
+        "imported": False,
+        "reason": None,
+    }
+
+    try:
+        descriptor, address = htlc_contract(swap, chain)
+        cli, wallet = ensure_watch_only_wallet(chain)
+
+        status["descriptor"] = descriptor
+        status["address"] = address
+        status["wallet"] = wallet
+
+        result = cli(
+            "importdescriptors",
+            [
+                {
+                    "desc": descriptor,
+                    "timestamp": "now",
+                    "active": False,
+                    "internal": False,
+                    "label": f"htlc-{swap.swap_id}-{chain}",
+                }
+            ],
+            wallet=wallet,
+        )
+
+        if not isinstance(result, list) or not result:
+            status["reason"] = "the node returned no import result"
+            return status
+
+        failed = [
+            item.get("error", {}).get("message", "unknown error")
+            for item in result
+            if isinstance(item, dict) and not item.get("success")
+        ]
+
+        if failed:
+            status["reason"] = "; ".join(failed)
+            return status
+
+        status["imported"] = True
+        return status
+
+    except Exception as e:
+        status["reason"] = f"{type(e).__name__}: {e}"
+        return status
+
+
+def htlc_solvability(swap, chain):
+    """
+    Whether a loaded wallet can currently solve this swap's HTLC output.
+
+    Asks each wallet that might: the participant wallet, which can spend
+    it if it still holds the keys, and the watch-only wallet, which
+    imported the public descriptor and can therefore at least see and
+    confirm the output.
+
+    Returns a status dict; a chain that cannot be reached reports
+    `solvable: None` with a reason rather than raising, because this is
+    reported in a read-only dashboard.
+    """
+    status = {
+        "chain": chain,
+        "address": None,
+        "wallet": None,
+        "solvable": None,
+        "reason": None,
+    }
+
+    fields = chain_dispatch(chain)
+    cli = fields["cli"]
+
+    try:
+        _descriptor, address = htlc_contract(swap, chain)
+    except Exception as e:
+        status["reason"] = f"{type(e).__name__}: {e}"
+        return status
+
+    status["address"] = address
+
+    for wallet in (
+        fields["wallet"],
+        watch_only_wallet_name(chain),
+    ):
+        try:
+            loaded = cli("listwallets")
+        except Exception as e:
+            status["reason"] = (
+                f"wallet service unavailable: {type(e).__name__}: {e}"
+            )
+            return status
+
+        if not isinstance(loaded, list) or wallet not in loaded:
+            continue
+
+        try:
+            info = cli(
+                "getaddressinfo",
+                address,
+                wallet=wallet,
+            )
+        except Exception:
+            continue
+
+        if isinstance(info, dict) and info.get("solvable"):
+            status["wallet"] = wallet
+            status["solvable"] = True
+            return status
+
+    status["solvable"] = False
+    status["reason"] = (
+        "no loaded wallet can solve this HTLC; import the descriptor with "
+        "`watch-htlc` (see docs/KEY_RECOVERY.md)"
+    )
+    return status
+
+
+def report_watch_only_import(swap, chain):
+    """
+    Import the HTLC into the watch-only wallet before funds move, loudly.
+
+    A failure here does not stop funding: the private keys are present at
+    this moment, so the swap is spendable, and refusing to fund because a
+    *watch-only* copy could not be recorded would break the case it exists
+    to protect. What it must not do is pass unmentioned, so the outcome is
+    printed either way.
+    """
+    status = import_watch_only_htlc(swap, chain)
+
+    print()
+    print(f"WATCH-ONLY {chain.upper()} HTLC")
+    print("=" * (12 + len(chain)))
+
+    if status["imported"]:
+        print("wallet:  ", status["wallet"])
+        print("address: ", status["address"])
+        print(
+            "PASS: descriptor imported; this HTLC stays solvable "
+            "without the signing wallet"
+        )
+        return status
+
+    print("wallet:  ", status["wallet"] or "(none)")
+    print("address: ", status["address"] or "-")
+    print(
+        "WARNING: the HTLC was NOT recorded in a watch-only wallet: "
+        f"{status['reason']}"
+    )
+    print(
+        "         Funding may continue, but a later loss of the signing "
+        "wallet would leave this swap unspendable."
+    )
+    return status
+
 
 def get_blake_contract_descriptor(swap):
     if not swap.blake_alice_pub:
@@ -685,14 +2641,7 @@ def get_blake_contract_descriptor(swap):
             "Swap has no BLAKE Bob pubkey"
         )
 
-    body = (
-        "wsh(or_i("
-        f"and_v(v:pk({swap.blake_bob_pub}),"
-        f"sha256({swap.secret_hash})),"
-        f"and_v(v:after({swap.blake_timeout}),"
-        f"pk({swap.blake_alice_pub}))"
-        "))"
-    )
+    body = htlc_descriptor_body(swap, "blake")
 
     info = blake_cli(
         "getdescriptorinfo",
@@ -717,34 +2666,7 @@ def get_btc_contract_descriptor(swap):
     if not swap.btc_bob_pub:
         raise ValueError("Swap has no Bitcoin Bob pubkey")
 
-    body = (
-        "wsh(or_i("
-        f"and_v(v:pk({swap.btc_alice_pub}),sha256({swap.secret_hash})),"
-        f"and_v(v:after({swap.btc_timeout}),pk({swap.btc_bob_pub}))"
-        "))"
-    )
-
-    info = btc_cli(
-        "getdescriptorinfo",
-        body,
-    )
-
-    return info["descriptor"]
-
-
-def get_btc_contract_descriptor(swap):
-    if not swap.btc_alice_pub:
-        raise ValueError("Swap has no Bitcoin Alice pubkey")
-
-    if not swap.btc_bob_pub:
-        raise ValueError("Swap has no Bitcoin Bob pubkey")
-
-    body = (
-        "wsh(or_i("
-        f"and_v(v:pk({swap.btc_alice_pub}),sha256({swap.secret_hash})),"
-        f"and_v(v:after({swap.btc_timeout}),pk({swap.btc_bob_pub}))"
-        "))"
-    )
+    body = htlc_descriptor_body(swap, "btc")
 
     info = btc_cli(
         "getdescriptorinfo",
@@ -844,11 +2766,25 @@ def classify_htlc_spend(
     """
     Classify a confirmed spend of our exact HTLC outpoint.
 
-    For our two-branch Miniscript contracts:
-      - presence of the valid SHA256 preimage => claim branch
-      - otherwise => refund branch
+    The contract is a two-branch Miniscript HTLC:
 
-    The spend itself has already been accepted by consensus.
+        wsh(or_i(and_v(v:pk(CLAIMER), sha256(H)),
+                 and_v(v:after(T), pk(REFUNDER))))
+
+    A P2WSH spend of it has one of exactly two shapes, with the or_i
+    selector immediately before the witness script:
+
+        claim:   <preimage(32B)> <signature> <01> <witnessScript>
+        refund:  <signature> <0-or-empty> <witnessScript>
+
+    The branch is therefore decided from the witness STRUCTURE, not
+    merely from the absence of a preimage. A witness matching neither
+    shape returns "unknown", and callers must treat that as a
+    mismatch and fail closed rather than assuming a refund.
+
+    The spend itself has already been accepted by consensus, and the
+    caller has already tied it to our exact HTLC outpoint, so the script
+    bytes need not be re-derived here.
     """
     htlc_input = None
 
@@ -877,6 +2813,16 @@ def classify_htlc_spend(
             "has no witness"
         )
 
+    #
+    # Need at least: <arg> <selector> <witnessScript>.
+    #
+    if len(witness) < 3:
+        return "unknown"
+
+    selector = witness[-2]
+
+    preimage_present = False
+
     for item in witness:
         if len(item) != 64:
             continue
@@ -887,9 +2833,127 @@ def classify_htlc_spend(
             continue
 
         if hashlib.sha256(candidate).hexdigest() == secret_hash:
+            preimage_present = True
+            break
+
+    if selector == "01":
+        # OP_IF taken: the claim branch, which must carry the preimage.
+        if preimage_present:
             return "claim"
 
-    return "refund"
+        return "unknown"
+
+    if selector in ("", "00"):
+        # OP_ELSE taken: the refund branch, which must not carry the
+        # preimage.
+        if preimage_present:
+            return "unknown"
+
+        return "refund"
+
+    return "unknown"
+
+
+def verify_announced_settlement(
+    swap,
+    chain,
+    txid,
+    blockhash,
+    expected_branch,
+):
+    """
+    Independently verify an untrusted settlement announcement
+    before allowing it to advance durable protocol state.
+
+    The announced transaction must:
+
+      * exist in the announced block,
+      * remain confirmed on the active chain,
+      * spend this swap's exact HTLC outpoint, and
+      * use the announced claim/refund branch.
+
+    Nothing from the peer announcement is persisted by this helper.
+    """
+    fields = chain_dispatch(chain)
+
+    cli = fields["cli"]
+    chain_name = fields["name"]
+
+    funding_txid = getattr(
+        swap,
+        fields["tx_field"],
+    )
+    funding_vout = getattr(
+        swap,
+        fields["vout_field"],
+    )
+
+    if not funding_txid:
+        raise RuntimeError(
+            f"SECURITY FAILURE: swap has no "
+            f"{chain_name} funding txid"
+        )
+
+    if funding_vout is None:
+        raise RuntimeError(
+            f"SECURITY FAILURE: swap has no "
+            f"{chain_name} funding vout"
+        )
+
+    tx = cli(
+        "getrawtransaction",
+        txid,
+        True,
+        blockhash,
+    )
+
+    if tx.get("in_active_chain") is False:
+        raise RuntimeError(
+            "SECURITY FAILURE: announced "
+            f"{chain_name} {expected_branch} transaction "
+            "is not on the active chain"
+        )
+
+    confirmations = int(
+        tx.get("confirmations", 0) or 0
+    )
+
+    if confirmations < 1:
+        raise RuntimeError(
+            "SECURITY FAILURE: announced "
+            f"{chain_name} {expected_branch} transaction "
+            "is not confirmed on the active chain"
+        )
+
+    spends_htlc = any(
+        vin.get("txid") == funding_txid
+        and int(vin.get("vout", -1)) == int(funding_vout)
+        for vin in tx.get("vin", [])
+    )
+
+    if not spends_htlc:
+        raise RuntimeError(
+            "SECURITY FAILURE: announced "
+            f"{chain_name} {expected_branch} transaction "
+            "does not spend this swap's HTLC"
+        )
+
+    actual_branch = classify_htlc_spend(
+        tx,
+        funding_txid,
+        funding_vout,
+        swap.secret_hash,
+    )
+
+    if actual_branch != expected_branch:
+        raise RuntimeError(
+            "SECURITY FAILURE: announced "
+            f"{chain_name} settlement branch mismatch: "
+            f"expected {expected_branch}, "
+            f"observed {actual_branch}"
+        )
+
+    return tx
 
 
 def find_confirmed_htlc_spend(
@@ -903,24 +2967,14 @@ def find_confirmed_htlc_spend(
     yet be found, fail closed rather than risk rebroadcasting
     a competing transaction.
     """
-    if chain == "btc":
-        cli = btc_cli
-        funding_txid = swap.btc_funding_txid
-        funding_vout = swap.btc_funding_vout
-        funding_blockhash = swap.btc_funding_blockhash
-        chain_name = "Bitcoin"
+    fields = chain_dispatch(chain)
 
-    elif chain == "blake":
-        cli = blake_cli
-        funding_txid = swap.blake_funding_txid
-        funding_vout = swap.blake_funding_vout
-        funding_blockhash = swap.blake_funding_blockhash
-        chain_name = "BLAKE"
+    cli = fields["cli"]
+    chain_name = fields["name"]
 
-    else:
-        raise ValueError(
-            f"Unknown HTLC chain: {chain}"
-        )
+    funding_txid = getattr(swap, fields["tx_field"])
+    funding_vout = getattr(swap, fields["vout_field"])
+    funding_blockhash = getattr(swap, fields["block_field"])
 
     if not funding_txid:
         raise ValueError(
@@ -1208,20 +3262,70 @@ def find_confirmed_htlc_spend(
         cli("getblockcount")
     )
 
-    for height in range(
-        start_height,
-        tip_height + 1,
-    ):
-        blockhash = cli(
-            "getblockhash",
-            height,
+    if start_height < 0:
+        raise RuntimeError(
+            "Invalid historical settlement scan range"
         )
 
-        block = cli(
-            "getblock",
-            blockhash,
-            2,
+    # A reorg can disconnect the recorded funding block. Its height is
+    # then above the new tip. That is "not confirmed", not a bad range.
+    if start_height > tip_height:
+        raise RuntimeError(
+            "SECURITY FAILURE: recorded funding block is not confirmed "
+            "on the active chain"
         )
+
+    scan_count = tip_height - start_height + 1
+
+    if scan_count > funding_scan_max_blocks():
+        raise RuntimeError(
+            "Historical settlement scan exceeds configured limit"
+        )
+
+    if funding_blockhash:
+        if cli("getblockhash", start_height) != funding_blockhash:
+            raise RuntimeError(
+                "Recorded funding block is not on the active chain"
+            )
+
+    def expected_address():
+        # Only needed when a synchronized compact-filter index
+        # is available. Traditional spender discovery relies
+        # on the recorded funding outpoint.
+        if chain == "blake":
+            return derive_blake_contract_address(
+                get_blake_contract_descriptor(swap)
+            )
+
+        if chain == "btc":
+            return derive_btc_contract_address(
+                get_btc_contract_descriptor(swap)
+            )
+
+        raise ValueError(f"Unknown settlement chain: {chain}")
+
+    scan_tip_hash = cli("getblockhash", tip_height)
+
+    def verify_scan_tip():
+        if (
+            int(cli("getblockcount")) != tip_height
+            or cli("getblockhash", tip_height) != scan_tip_hash
+        ):
+            raise RuntimeError(
+                "Chain tip changed during settlement discovery; retry"
+            )
+
+    print(
+        "SETTLEMENT SCAN:",
+        chain.upper(),
+        f"start={start_height}",
+        f"tip={tip_height}",
+        f"blocks={scan_count}",
+    )
+
+    for height, blockhash, block in funding_candidate_blocks(
+        cli, expected_address, start_height, tip_height
+    ):
 
         for tx in block.get("tx", []):
             spends_htlc = False
@@ -1244,11 +3348,15 @@ def find_confirmed_htlc_spend(
                 swap.secret_hash,
             )
 
+            verify_scan_tip()
+
             return {
                 "txid": tx["txid"],
                 "blockhash": blockhash,
                 "branch": branch,
             }
+
+    verify_scan_tip()
 
     # No confirmed spend was found.
     #
@@ -1272,45 +3380,54 @@ def find_confirmed_htlc_spend(
 
     return None
 
+def transaction_in_mempool(cli, txid):
+    """
+    Return the node's mempool entry for txid, or None when the node does
+    not have it in its mempool.
+
+    Callers must branch on presence/absence rather than on the wording
+    of an error message, which varies by node version and locale. A node
+    that is genuinely unreachable fails loudly on the next RPC call, so
+    treating an error here as "not in mempool" does not mask an outage.
+    """
+    if not txid:
+        return None
+
+    try:
+        return cli(
+            "getmempoolentry",
+            txid,
+        )
+    except RuntimeError:
+        return None
+
+
 def require_recovered_branch(
     swap,
     chain,
     expected_branch,
+    recorded_txid_override=None,
 ):
-    if chain == "btc":
-        cli = btc_cli
+    fields = chain_dispatch(chain)
 
-        if expected_branch == "claim":
-            recorded_txid = swap.btc_claim_txid
-        elif expected_branch == "refund":
-            recorded_txid = swap.btc_refund_txid
-        else:
-            raise ValueError(
-                f"Unknown Bitcoin settlement branch: {expected_branch}"
-            )
+    cli = fields["cli"]
 
-        funding_txid = swap.btc_funding_txid
-        funding_vout = swap.btc_funding_vout
-
-    elif chain == "blake":
-        cli = blake_cli
-
-        if expected_branch == "claim":
-            recorded_txid = swap.blake_claim_txid
-        elif expected_branch == "refund":
-            recorded_txid = swap.blake_refund_txid
-        else:
-            raise ValueError(
-                f"Unknown BLAKE settlement branch: {expected_branch}"
-            )
-
-        funding_txid = swap.blake_funding_txid
-        funding_vout = swap.blake_funding_vout
-
-    else:
+    if expected_branch not in ("claim", "refund"):
         raise ValueError(
-            f"Unknown HTLC chain: {chain}"
+            f"Unknown {fields['name']} settlement branch: "
+            f"{expected_branch}"
         )
+
+    if recorded_txid_override is not None:
+        recorded_txid = recorded_txid_override
+    else:
+        recorded_txid = getattr(
+            swap,
+            f"{chain}_{expected_branch}_txid",
+        )
+
+    funding_txid = getattr(swap, fields["tx_field"])
+    funding_vout = getattr(swap, fields["vout_field"])
 
     #
     # If this participant previously broadcast an exact settlement
@@ -1322,12 +3439,15 @@ def require_recovered_branch(
     # rebroadcast against an unavailable outpoint.
     #
     if recorded_txid:
-        try:
-            cli(
-                "getmempoolentry",
-                recorded_txid,
-            )
+        #
+        # Branch on the *presence* of a mempool entry rather than on the
+        # wording of an error message: node text varies by version and
+        # locale. A node that is genuinely unreachable fails loudly on
+        # the next RPC call, so this does not mask an outage.
+        #
+        entry = transaction_in_mempool(cli, recorded_txid)
 
+        if entry is not None:
             tx = cli(
                 "getrawtransaction",
                 recorded_txid,
@@ -1349,9 +3469,121 @@ def require_recovered_branch(
 
             return "pending"
 
-        except RuntimeError as e:
-            if "Transaction not in mempool" not in str(e):
-                raise
+        #
+        # A node restart can legitimately lose its mempool.  If durable
+        # state also contains the exact signed transaction, verify that
+        # transaction independently before rebroadcasting it.
+        #
+        # Settlement branches may store this recovery material.
+        # getattr keeps older swap records and branches without durable
+        # signed hex backward-compatible.
+        #
+        recorded_hex = getattr(
+            swap,
+            f"{chain}_{expected_branch}_hex",
+            None,
+        )
+
+        if recorded_hex:
+            decoded = cli(
+                "decoderawtransaction",
+                recorded_hex,
+            )
+
+            decoded_txid = decoded.get("txid")
+
+            if decoded_txid != recorded_txid:
+                raise RuntimeError(
+                    "SECURITY FAILURE: durable signed settlement "
+                    "transaction does not match recorded txid"
+                )
+
+            actual = classify_htlc_spend(
+                decoded,
+                funding_txid,
+                funding_vout,
+                swap.secret_hash,
+            )
+
+            if actual != expected_branch:
+                raise RuntimeError(
+                    "SECURITY FAILURE: durable signed settlement "
+                    f"uses {actual} branch; expected {expected_branch}"
+                )
+
+            #
+            # include_mempool=True is intentional.  If some other
+            # unconfirmed transaction is already spending the HTLC,
+            # gettxout returns None and we MUST NOT rebroadcast.
+            #
+            utxo = cli(
+                "gettxout",
+                funding_txid,
+                funding_vout,
+            )
+
+            if utxo is not None:
+                try:
+                    rebroadcast_txid = cli(
+                        "sendrawtransaction",
+                        recorded_hex,
+                    )
+                except RuntimeError as broadcast_error:
+                    #
+                    # The exact transaction may already be confirmed.
+                    # Do not infer that from node error text or numeric
+                    # codes.  Ask the existing active-chain recovery
+                    # logic to prove it independently.
+                    #
+                    found = find_confirmed_htlc_spend(
+                        swap,
+                        chain,
+                    )
+
+                    if found is None:
+                        raise broadcast_error
+
+                    actual = found["branch"]
+
+                    if actual != expected_branch:
+                        raise RuntimeError(
+                            "SECURITY FAILURE: HTLC was already "
+                            f"spent by the {actual} branch; "
+                            f"expected {expected_branch}"
+                        )
+
+                    if found["txid"] != recorded_txid:
+                        raise RuntimeError(
+                            "SECURITY FAILURE: confirmed settlement "
+                            "txid differs from durable signed "
+                            "transaction"
+                        )
+
+                    return found
+
+                if rebroadcast_txid != recorded_txid:
+                    raise RuntimeError(
+                        "SECURITY FAILURE: exact settlement "
+                        "rebroadcast returned a different txid"
+                    )
+
+                print()
+                print(
+                    f"{fields['name']} "
+                    f"{expected_branch.upper()} "
+                    "REBROADCAST FROM DURABLE STATE"
+                )
+                print("=" * 46)
+                print("txid:  ", recorded_txid)
+                print("block:  pending")
+                print("state: ", swap.state)
+                print()
+                print(
+                    "PASS: exact stored signed transaction "
+                    "was rebroadcast"
+                )
+
+                return "pending"
 
     found = find_confirmed_htlc_spend(
         swap,
@@ -1429,24 +3661,48 @@ def command_extract_secret(args):
     )
 
 def auto_mine_enabled():
-    raw = os.environ.get(
-        "BLAKE_SWAP_AUTO_MINE",
-        "1",
-    ).strip().lower()
+    """
+    Whether to mine a confirmation after a broadcast.
 
-    if raw in {"1", "true", "yes", "on"}:
-        return True
+    Regtest defaults to on. Mainnet never mines. An explicit request
+    to mine on mainnet is refused so a broadcast is not followed by a
+    generatetoaddress call.
+    """
+    raw = os.environ.get("BLAKE_SWAP_AUTO_MINE")
 
-    if raw in {"0", "false", "no", "off"}:
+    if raw is None:
+        enabled = True
+    else:
+        value = raw.strip().lower()
+
+        if value in {"1", "true", "yes", "on"}:
+            enabled = True
+        elif value in {"0", "false", "no", "off"}:
+            enabled = False
+        else:
+            raise ValueError(
+                "BLAKE_SWAP_AUTO_MINE must be 0/1, "
+                "false/true, no/yes, or off/on"
+            )
+
+    if BLAKE_NETWORK == "main":
+        if enabled and raw is not None:
+            raise ChainConfigurationError(
+                "BLAKE_SWAP_AUTO_MINE must be 0 on mainnet. "
+                "Mainnet cannot mine a confirmation."
+            )
+
         return False
 
-    raise ValueError(
-        "BLAKE_SWAP_AUTO_MINE must be 0/1, "
-        "false/true, no/yes, or off/on"
-    )
+    return enabled
 
 
 def mine_btc(blocks=1):
+    if BLAKE_NETWORK != "regtest":
+        raise ChainConfigurationError(
+            "Refusing to mine: block generation is only for regtest"
+        )
+
     wallet = BTC_WALLET
 
     addr = btc_cli(
@@ -1463,7 +3719,230 @@ def mine_btc(blocks=1):
     )
 
 
-def get_wallet_pubkey(chain_cli, wallet):
+def sign_refund_psbt(swap, chain, psbt):
+    """Sign a refund using the native wallet or an explicit recovery signer.
+
+    The recovery override is scoped to one exact swap. It changes only
+    the signer, never the blockchain backend or refund destination.
+    """
+    if chain == "blake":
+        native_cli = blake_cli
+        native_wallet = BLAKE_WALLET
+        expected_pubkey = swap.blake_alice_pub
+
+    elif chain == "btc":
+        native_cli = btc_cli
+        native_wallet = BTC_WALLET
+        expected_pubkey = swap.btc_bob_pub
+
+    else:
+        raise ValueError("Unknown refund chain")
+
+    recovery_id = os.environ.get(
+        "BLAKE_SWAP_RECOVERY_SWAP_ID", ""
+    )
+
+    signer_chain = os.environ.get(
+        "BLAKE_SWAP_RECOVERY_SIGNER_CHAIN", ""
+    )
+
+    signer_wallet = os.environ.get(
+        "BLAKE_SWAP_RECOVERY_SIGNER_WALLET", ""
+    )
+
+    settings = (recovery_id, signer_chain, signer_wallet)
+
+    if not any(settings):
+        return sign_wallet_psbt(
+            native_cli, psbt, native_wallet
+        )
+
+    if not all(settings):
+        raise RuntimeError(
+            "Incomplete explicit recovery signer configuration"
+        )
+
+    if recovery_id != swap.swap_id:
+        raise RuntimeError(
+            "Recovery signer is configured for a different swap"
+        )
+
+    if signer_chain == "btc":
+        signer_cli = btc_cli
+    elif signer_chain == "blake":
+        signer_cli = blake_cli
+    else:
+        raise RuntimeError("Invalid recovery signer chain")
+
+    if not expected_pubkey:
+        raise RuntimeError("Missing expected refund public key")
+
+    wallet_info = signer_cli(
+        "getwalletinfo",
+        wallet=signer_wallet,
+    )
+
+    if wallet_info.get("private_keys_enabled") is not True:
+        raise RuntimeError(
+            "Recovery signer does not have private keys enabled"
+        )
+
+    # The original settlement keys were created as native SegWit
+    # wallet addresses. Reconstruct the key address on the signer.
+    key_desc = signer_cli(
+        "getdescriptorinfo",
+        f"wpkh({expected_pubkey})",
+    )["descriptor"]
+
+    addresses = signer_cli(
+        "deriveaddresses",
+        key_desc,
+    )
+
+    if not isinstance(addresses, list) or len(addresses) != 1:
+        raise RuntimeError("Unable to derive refund key address")
+
+    info = signer_cli(
+        "getaddressinfo",
+        addresses[0],
+        wallet=signer_wallet,
+    )
+
+    if (
+        info.get("ismine") is not True
+        or info.get("iswatchonly") is True
+        or info.get("pubkey") != expected_pubkey
+    ):
+        raise RuntimeError(
+            "Recovery wallet does not own the exact refund key"
+        )
+
+    # Inspect the PSBT using the destination blockchain's node.
+    before = native_cli("decodepsbt", psbt)
+
+    inputs = before.get("inputs", [])
+
+    if len(inputs) != 1:
+        raise RuntimeError(
+            "Recovery refund PSBT must have exactly one input"
+        )
+
+    if inputs[0].get("partial_signatures"):
+        raise RuntimeError(
+            "Recovery refund PSBT already contains signatures"
+        )
+
+    if inputs[0].get("final_scriptwitness"):
+        raise RuntimeError(
+            "Recovery refund PSBT is already finalized"
+        )
+
+    result = sign_wallet_psbt(
+        signer_cli,
+        psbt,
+        signer_wallet,
+    )
+
+    after = native_cli(
+        "decodepsbt", result["psbt"]
+    )
+
+    if before["tx"] != after["tx"]:
+        raise RuntimeError(
+            "Recovery signer changed the unsigned transaction"
+        )
+
+    signed_inputs = after.get("inputs", [])
+
+    if len(signed_inputs) != 1:
+        raise RuntimeError(
+            "Recovery signer changed the PSBT input count"
+        )
+
+    for field in ("witness_utxo", "witness_script"):
+        if (
+            field not in inputs[0]
+            or inputs[0][field] != signed_inputs[0].get(field)
+        ):
+            raise RuntimeError(
+                "Recovery signer changed the refund contract"
+            )
+
+    signatures = signed_inputs[0].get(
+        "partial_signatures", {}
+    )
+
+    if set(signatures) != {expected_pubkey}:
+        raise RuntimeError(
+            "Recovery signer did not supply the exact refund signature"
+        )
+
+    print(
+        "PASS: Explicit recovery wallet signed refund",
+        f"chain={signer_chain}",
+        f"wallet={signer_wallet}",
+    )
+
+    return result
+
+
+def sign_wallet_psbt(cli, psbt, wallet):
+    """Sign a settlement PSBT without finalizing its inputs.
+
+    Select the node's RPC interface before requesting signatures.
+    Unknown interfaces fail closed rather than guessing.
+    """
+    help_text = cli("help", "walletprocesspsbt")
+
+    if not isinstance(help_text, str):
+        raise RuntimeError(
+            "Unable to determine walletprocesspsbt interface"
+        )
+
+    signature = help_text.strip().splitlines()[0] if help_text.strip() else ""
+
+    if (
+        "walletprocesspsbt" in signature
+        and "options" in signature
+        and "Named Arguments:" in help_text
+    ):
+        return cli(
+            "walletprocesspsbt",
+            psbt,
+            {
+                "sign": True,
+                "sighashtype": "ALL",
+                "bip32derivs": True,
+                "finalize": False,
+            },
+            wallet=wallet,
+        )
+
+    if (
+        "walletprocesspsbt" in signature
+        and "sign" in signature
+        and "sighashtype" in signature
+        and "bip32derivs" in signature
+        and "finalize" in signature
+    ):
+        return cli(
+            "walletprocesspsbt",
+            psbt,
+            True,
+            "ALL",
+            True,
+            False,
+            wallet=wallet,
+        )
+
+    raise RuntimeError(
+        "Unsupported walletprocesspsbt RPC interface"
+    )
+
+
+def get_wallet_pubkey(
+    chain_cli, wallet, *, swap=None, key_field=None
+):
     address = chain_cli(
         "getnewaddress",
         "",
@@ -1484,10 +3963,49 @@ def get_wallet_pubkey(chain_cli, wallet):
             f"Could not obtain pubkey for wallet {wallet}"
         )
 
+    if swap is not None:
+        allowed_fields = {
+            "blake_alice_pub",
+            "blake_bob_pub",
+            "btc_alice_pub",
+            "btc_bob_pub",
+        }
+
+        if key_field not in allowed_fields:
+            raise ValueError("Invalid local settlement key field")
+
+        if info.get("ismine") is not True:
+            raise RuntimeError(
+                "Settlement key does not belong to configured wallet"
+            )
+
+        if info.get("iswatchonly") is True:
+            raise RuntimeError(
+                "Settlement key belongs to a watch-only wallet"
+            )
+
+        provenance = dict(swap.local_signing_keys or {})
+
+        provenance[key_field] = {
+            "pubkey": pubkey,
+            "address": address,
+            "wallet": wallet,
+            "chain": key_field.split("_", 1)[0],
+            "master_fingerprint": info.get("hdmasterfingerprint"),
+            "derivation_path": info.get("hdkeypath"),
+        }
+
+        swap.local_signing_keys = provenance
+
     return pubkey
 
 
 def mine_blake(blocks=1):
+    if BLAKE_NETWORK != "regtest":
+        raise ChainConfigurationError(
+            "Refusing to mine: block generation is only for regtest"
+        )
+
     wallet = BLAKE_WALLET
 
     addr = blake_cli(
@@ -1538,20 +4056,15 @@ def write_funding_intent(
         "secret_hash": swap.secret_hash,
     }
 
-    tmp = path.with_name(path.name + ".tmp")
-
-    with open(tmp, "w") as f:
-        json.dump(
-            data,
-            f,
-            indent=2,
-            sort_keys=True,
-        )
-        f.write("\n")
-        f.flush()
-        os.fsync(f.fileno())
-
-    os.replace(tmp, path)
+    #
+    # The funding marker is what makes a broadcast resumable, so the
+    # rename must be durable before any funds can move.
+    #
+    atomic_write_json(
+        path,
+        data,
+        fsync_directory=True,
+    )
 
     return path
 
@@ -1584,20 +4097,16 @@ def record_funding_broadcast(
     data["txid"] = str(txid)
     data["vout"] = int(vout)
 
-    tmp = path.with_name(path.name + ".tmp")
-
-    with open(tmp, "w") as f:
-        json.dump(
-            data,
-            f,
-            indent=2,
-            sort_keys=True,
-        )
-        f.write("\n")
-        f.flush()
-        os.fsync(f.fileno())
-
-    os.replace(tmp, path)
+    #
+    # Extending the marker must be at least as durable as creating it:
+    # a broadcast whose identity was lost would send a second funding
+    # transaction for a contract that is already paid.
+    #
+    atomic_write_json(
+        path,
+        data,
+        fsync_directory=True,
+    )
 
 
 def locate_wallet_payment_output(
@@ -1681,6 +4190,88 @@ def clear_funding_intent(swap_id, chain):
         pass
 
 
+def reconcile_funding_intent(swap, chain):
+    """
+    Resolve a funding intent against this participant's own wallet.
+
+    An intent is written before money may move and cleared once the
+    outpoint is durable. A crash between those two points leaves an
+    orphan that would otherwise block timeout refresh forever, because
+    an existing intent means a spend may have started.
+
+    Read-only with respect to the chains: it never broadcasts, never
+    mines, and never clears an unresolved intent. Returns:
+
+        "none"       no intent exists; nothing to resolve
+        "confirmed"  the exact payment is confirmed, so the funding
+                     happened and the swap's own record is the authority
+                     from here on; the intent was cleared
+        "pending"    the exact payment exists but is unconfirmed, so a
+                     broadcast is genuinely in flight
+        "absent"     no payment to the intent's address is known to this
+                     wallet, which is consistent with a crash before the
+                     broadcast -- but not proof, since a replaced wallet
+                     would look the same
+        "unknown"    an intent exists but is unreadable or incomplete
+
+    "pending", "absent" and "unknown" all require an operator decision;
+    only "confirmed" is resolved automatically.
+    """
+    path = funding_intent_path(swap.swap_id, chain)
+
+    if not path.exists():
+        return "none"
+
+    try:
+        with open(path) as f:
+            intent = json.load(f)
+    except Exception:
+        return "unknown"
+
+    if not isinstance(intent, dict):
+        return "unknown"
+
+    address = intent.get("address")
+
+    if not address:
+        return "unknown"
+
+    if chain == "blake":
+        found = find_wallet_payment(
+            blake_cli,
+            BLAKE_WALLET,
+            address,
+            swap.blake_amount,
+        )
+    elif chain == "btc":
+        found = find_wallet_payment(
+            btc_cli,
+            BTC_WALLET,
+            address,
+            swap.btc_sats,
+            sats=True,
+        )
+    else:
+        return "unknown"
+
+    if not found:
+        #
+        # No payment this wallet ever made to that address. That is
+        # consistent with a crash before the broadcast, but it is not
+        # proof: a replaced or restored wallet would look the same. Do
+        # not clear it here; --clear-stale-intent exists for the
+        # operator to assert that no funding was broadcast.
+        #
+        return "absent"
+
+    _txid, _vout, blockhash = found
+
+    if blockhash:
+        clear_funding_intent(swap.swap_id, chain)
+        return "confirmed"
+
+    return "pending"
+
 
 FUNDING_LOCK_DIR = BASE_SWAP_DIR / "funding-locks"
 
@@ -1707,6 +4298,17 @@ def protocol_failpoint(name):
 
 
 
+#
+# Funding locks held by *this* process, keyed by (swap_id, chain).
+#
+# flock(2) locks belong to the open file description, not the process,
+# so acquiring the same lock twice in one process would block forever.
+# Tracking the keys we already hold turns that latent deadlock into an
+# immediate, named error.
+#
+_HELD_FUNDING_LOCKS = set()
+
+
 def serialized_funding(chain):
     """
     Serialize one local funding operation per swap+chain.
@@ -1717,6 +4319,14 @@ def serialized_funding(chain):
     """
     def decorate(fn):
         def wrapped(args):
+            key = (args.swap_id, chain)
+
+            if key in _HELD_FUNDING_LOCKS:
+                raise RuntimeError(
+                    "SECURITY FAILURE: nested funding lock for "
+                    f"{args.swap_id} on {chain} would deadlock"
+                )
+
             FUNDING_LOCK_DIR.mkdir(
                 parents=True,
                 exist_ok=True,
@@ -1733,9 +4343,13 @@ def serialized_funding(chain):
                     fcntl.LOCK_EX,
                 )
 
+                _HELD_FUNDING_LOCKS.add(key)
+
                 try:
                     return fn(args)
                 finally:
+                    _HELD_FUNDING_LOCKS.discard(key)
+
                     fcntl.flock(
                         lock_file.fileno(),
                         fcntl.LOCK_UN,
@@ -1849,6 +4463,83 @@ def find_wallet_payment(
     return None
 
 
+def verify_confirmed_funding_anchor(
+    swap,
+    chain,
+    txid,
+    vout,
+    blockhash,
+):
+    """
+    Prove that an exact funding outpoint is confirmed in a block which
+    remains on the active chain before durable protocol state advances.
+
+    A wallet-reported blockhash is only a recovery hint. The chain is
+    authoritative.
+    """
+    if not txid:
+        raise RuntimeError(
+            f"SECURITY FAILURE: {chain.upper()} funding has no txid"
+        )
+
+    if vout is None:
+        raise RuntimeError(
+            f"SECURITY FAILURE: {chain.upper()} funding has no vout"
+        )
+
+    if not blockhash:
+        raise RuntimeError(
+            f"SECURITY FAILURE: {chain.upper()} funding has no "
+            "confirmed block anchor"
+        )
+
+    fields = chain_dispatch(chain)
+    cli = fields["cli"]
+
+    tx = cli(
+        "getrawtransaction",
+        txid,
+        True,
+        blockhash,
+    )
+
+    if tx.get("in_active_chain") is False:
+        raise RuntimeError(
+            "SECURITY FAILURE: "
+            f"{chain.upper()} funding transaction is not "
+            "on the active chain"
+        )
+
+    confirmations = int(
+        tx.get("confirmations", 0) or 0
+    )
+
+    if confirmations < 1:
+        raise RuntimeError(
+            "SECURITY FAILURE: "
+            f"{chain.upper()} funding transaction is not "
+            "confirmed on the active chain"
+        )
+
+    output = _decoded_output(
+        tx,
+        int(vout),
+    )
+
+    _require_funding_output_matches(
+        swap,
+        chain,
+        output,
+    )
+
+    return {
+        "txid": txid,
+        "vout": int(vout),
+        "blockhash": blockhash,
+        "confirmations": confirmations,
+    }
+
+
 def recover_blake_funding(swap, address):
     found = find_wallet_payment(
         blake_cli,
@@ -1918,6 +4609,8 @@ def command_fund_ready_swap(args):
     fund-blake implementation. The underlying funding command retains
     all of its normal validation, serialization, and crash recovery.
     """
+    guard_mainnet_spend(None)
+
     import asyncio
     import json
     from types import SimpleNamespace
@@ -1925,11 +4618,7 @@ def command_fund_ready_swap(args):
     me = current_nostr_pubkey()
     candidates = []
 
-    for path in sorted(BASE_SWAP_DIR.glob("*.json")):
-        # Exclude non-swap JSON files that may live in the state root.
-        if len(path.stem) != 12:
-            continue
-
+    for path in local_swap_paths():
         try:
             with open(path) as f:
                 data = json.load(f)
@@ -2105,157 +4794,9 @@ def command_fund_ready_swap(args):
     command_fund_blake(ns)
 
 
-def _witness_sighash_types(tx):
-    """
-    Yield the signature hash type byte of every input's DER signature.
-
-    The funding wallet is P2WPKH ([signature, pubkey]); a P2WSH witness puts
-    the signature among the items the script consumes, with the witness script
-    last. The last byte of a DER signature record is the type the verifier
-    reads.
-    """
-    for vin in tx.get("vin", []):
-        witness = vin.get("txinwitness") or []
-
-        if not witness:
-            raise RuntimeError(
-                "SECURITY FAILURE: funding input has no witness; "
-                "its signature type cannot be checked"
-            )
-
-        found = None
-
-        for index, item in enumerate(witness):
-            try:
-                raw = bytes.fromhex(item)
-            except ValueError:
-                continue
-
-            if index == len(witness) - 1 and len(witness) > 2:
-                # The final item of a P2WSH witness is the script.
-                continue
-
-            if len(raw) < 9 or raw[0] != 0x30:
-                continue
-
-            # DER: 0x30 | length | ... | sighash. raw[1] is the DER length,
-            # which is len(raw) - 3 once the trailing type byte is counted.
-            if raw[1] != len(raw) - 3:
-                continue
-
-            found = raw[-1]
-            break
-
-        if found is None:
-            raise RuntimeError(
-                "SECURITY FAILURE: no DER signature found in a "
-                "funding input witness"
-            )
-
-        yield found
-
-
-def require_funding_signature_type(tx, unified):
-    """
-    The taker's funding check.
-
-    BLAKE funding must opt into SIGHASH_UNIFIED (0x21), so the spend is
-    invalid on Bitcoin. BTC funding must not, because Bitcoin cannot verify
-    the unified message. The checks are about the transaction, not the coin's
-    ancestry.
-    """
-    for sighash in _witness_sighash_types(tx):
-        if unified and sighash != 0x21:
-            raise RuntimeError(
-                "SECURITY FAILURE: BLAKE funding input is signed with "
-                f"sighash {sighash:#x}, not the XBT unified type 0x21; "
-                "a shared coin spent this way is valid on Bitcoin"
-            )
-
-        if not unified and sighash == 0x21:
-            raise RuntimeError(
-                "SECURITY FAILURE: BTC funding input is signed with "
-                "SIGHASH_UNIFIED, which Bitcoin does not implement"
-            )
-
-
-def assert_funding_signature(cli, txid, blockhash, unified):
-    """
-    Fetch a confirmed funding transaction and apply the taker's type check.
-
-    Used by the receive path and by sync-funding recovery, so a recovered
-    funding cannot bypass the check.
-    """
-    if not unified_sighash_required():
-        return
-
-    tx = cli(
-        "getrawtransaction",
-        txid,
-        True,
-        blockhash,
-    )
-
-    require_funding_signature_type(
-        tx,
-        unified=unified,
-    )
-
-
-def unified_sighash_required():
-    """
-    The swap's XBT leg is always XBT-only. The only exception is the local
-    regtest rig, where the fork is not scheduled and the node would reject an
-    opted-in signature; the rig sets BLAKE_SWAP_REGTEST=1.
-    """
-    if os.environ.get("BLAKE_SWAP_REGTEST", "") == "1":
-        return False
-
-    try:
-        chain = str(
-            blake_cli("getblockchaininfo").get("chain", "")
-        ).lower()
-    except Exception:
-        # Fail closed: if the network cannot be read, require the mainnet rule.
-        return True
-
-    return chain != "regtest"
-
-
-def assert_no_walletoldsigs():
-    """
-    -walletoldsigs is not allowed on the XBT node used by the app or gateway.
-
-    The XBT wallet must always sign SIGHASH_UNIFIED; the option is the only way
-    to give that up. The config is checked when it is local; a remote node is
-    still covered by the taker's funding check.
-    """
-    conf = Path(BLAKE_DATADIR) / "bitcoin.conf"
-
-    if not conf.is_file():
-        return
-
-    for line in conf.read_text().splitlines():
-        line = line.strip()
-
-        if not line or line.startswith("#"):
-            continue
-
-        key, _, value = line.partition("=")
-
-        if key.strip().lower() != "walletoldsigs":
-            continue
-
-        if value.strip().lower() not in ("", "0", "false", "no"):
-            raise RuntimeError(
-                "SECURITY FAILURE: walletoldsigs=1 is set on the XBT node; "
-                "the XBT wallet must always sign SIGHASH_UNIFIED"
-            )
-
-
 @serialized_funding("blake")
 def command_fund_blake(args):
-    assert_no_walletoldsigs()
+    guard_mainnet_spend(args.swap_id)
 
     swap = load_swap(
         args.swap_id,
@@ -2322,7 +4863,9 @@ def command_fund_blake(args):
                 .get("trusted", 0)
             )
         )
-        required = Decimal(str(swap.blake_amount))
+        required = blake_amount_decimal(
+            swap.blake_amount_base_units
+        )
 
         if trusted < required:
             print()
@@ -2340,6 +4883,14 @@ def command_fund_blake(args):
                 "Insufficient trusted BLAKE balance for HTLC funding"
             )
 
+        #
+        # Record the HTLC as watch-only before any funds move, so a later
+        # loss of the signing wallet does not leave a funded swap that
+        # cannot even be observed. Non-fatal by design; see
+        # report_watch_only_import().
+        #
+        report_watch_only_import(swap, "blake")
+
         # Persist intent before funds may move.
         write_funding_intent(
             swap,
@@ -2348,10 +4899,30 @@ def command_fund_blake(args):
             swap.blake_amount,
         )
 
+        funding_rate, funding_rate_source = funding_fee_rate(
+            blake_cli,
+            "blake",
+        )
+
+        print(
+            "BLAKE funding fee rate:",
+            funding_rate,
+            "sat/vB",
+            f"({funding_rate_source})",
+        )
+
         txid = blake_cli(
             "sendtoaddress",
             address,
             swap.blake_amount,
+            "",
+            "",
+            "false",
+            "true",
+            "null",
+            "unset",
+            "null",
+            str(funding_rate),
             wallet=BLAKE_WALLET,
         )
 
@@ -2408,6 +4979,14 @@ def command_fund_blake(args):
         )
         return
 
+    verify_confirmed_funding_anchor(
+        swap,
+        "blake",
+        txid,
+        contract_vout,
+        blockhash,
+    )
+
     swap.blake_funding_txid = txid
     swap.blake_funding_vout = contract_vout
     swap.blake_funding_blockhash = blockhash
@@ -2431,6 +5010,108 @@ def command_fund_blake(args):
     print("vout:   ", contract_vout)
     print("block:  ", blockhash)
     print("state:  ", swap.state)
+
+def superseded_placeholders(keep_swap_id, role):
+    """
+    Local OFFERED swaps that are pure, unannounced placeholders.
+
+    A placeholder has no counterparty, no Alice contract keys (filling
+    those in is what `publish-offer` does) and no funding or settlement
+    transaction. Nobody else can be relying on such a record, so creating
+    a new swap supersedes it.
+
+    Anything that has been announced is deliberately excluded: it may
+    still be accepted, so it is left alone and reported instead of being
+    archived behind the operator's back.
+    """
+    placeholders = []
+
+    for path in local_swap_paths():
+        if path.stem == keep_swap_id:
+            continue
+
+        try:
+            candidate = load_swap(path.stem, role=role)
+        except Exception:
+            continue
+
+        if candidate.state != State.OFFERED.value:
+            continue
+
+        if (
+            candidate.nostr_bob_pub
+            or candidate.blake_alice_pub
+            or candidate.btc_alice_pub
+        ):
+            continue
+
+        if any(
+            getattr(candidate, field, None)
+            for field in (
+                "blake_funding_txid",
+                "btc_funding_txid",
+                "btc_claim_txid",
+                "blake_claim_txid",
+                "btc_refund_txid",
+                "blake_refund_txid",
+            )
+        ):
+            continue
+
+        placeholders.append(candidate)
+
+    return placeholders
+
+
+def archive_superseded_placeholders(keep_swap_id, role):
+    """
+    Archive the local placeholders a newly created swap supersedes.
+
+    Auto-archiving is safe only for a record nobody else can reference,
+    which is exactly what `superseded_placeholders` identifies, and the
+    archive directory preserves it either way. Every archive is
+    announced: a swap that disappears silently is the failure being
+    fixed, so the replacement must never be quiet about it.
+    """
+    placeholders = superseded_placeholders(keep_swap_id, role)
+
+    if not placeholders:
+        return []
+
+    archive_dir = BASE_SWAP_DIR / "archive"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+
+    archived = []
+
+    for candidate in placeholders:
+        source = swap_path(candidate.swap_id)
+        target = archive_dir / source.name
+
+        if target.exists():
+            continue
+
+        shutil.move(str(source), str(target))
+        archived.append(candidate.swap_id)
+
+    if archived:
+        print()
+        print("SUPERSEDED PLACEHOLDER ARCHIVED")
+        print("==============================")
+        print("new swap:", keep_swap_id)
+
+        for swap_id in archived:
+            print("archived: ", swap_id)
+
+        print()
+        print(
+            "PASS: the archived record was never announced, so no "
+            "counterparty can reference it"
+        )
+        print("PASS: it was preserved under archive/, not deleted")
+        print()
+
+    return archived
+
 
 def command_new(args):
     #
@@ -2474,6 +5155,46 @@ def command_new(args):
             args.btc_timeout,
         )
 
+        #
+        # Explicit heights are a test/regtest override, but the offer
+        # they produce must still be well formed: a peer refuses an
+        # offer with no v1.5 metadata, so an explicit swap could never
+        # be accepted. Advertise the wall-clock windows that the
+        # supplied heights actually imply, measured from the chain tips
+        # make_swap just recorded.
+        #
+        # This does not weaken the peer's safety check: Bob still
+        # validates the advertised windows AND the real heights against
+        # his own policy, so an explicit offer that leaves too little
+        # recovery time is rejected exactly as a derived one would be.
+        #
+        policy = TimeoutPolicy()
+
+        btc_reference_height = int(
+            swap.btc_scan_start_height
+        )
+        blake_reference_height = int(
+            swap.blake_scan_start_height
+        )
+
+        btc_window = max(
+            0,
+            swap.btc_timeout - btc_reference_height,
+        ) * policy.btc_block_seconds
+
+        blake_window = max(
+            0,
+            swap.blake_timeout - blake_reference_height,
+        ) * policy.blake_block_seconds
+
+        swap.timeout_policy_version = "1.5"
+        swap.btc_timeout_window_seconds = btc_window
+        swap.blake_timeout_window_seconds = blake_window
+        swap.bob_recovery_seconds = max(
+            0,
+            blake_window - btc_window,
+        )
+
     else:
         #
         # v1.5 production-style construction.
@@ -2492,7 +5213,7 @@ def command_new(args):
             )
         )
 
-        timeout_plan = build_timeout_plan(
+        timeout_plan = build_proposal_timeout_plan(
             btc_height=btc_height,
             blake_height=blake_height,
             policy=timeout_policy,
@@ -2554,6 +5275,11 @@ def command_new(args):
 
     path = save_swap(
         swap
+    )
+
+    archive_superseded_placeholders(
+        swap.swap_id,
+        os.environ.get("BLAKE_SWAP_ROLE", "alice"),
     )
 
     print_swap(
@@ -2653,21 +5379,47 @@ def command_refresh_timeouts(args):
             )
 
     #
-    # Funding intents are written before money may move.
-    # Their existence means a crash-window funding action
-    # may have started even if canonical state is still OFFERED.
+    # Funding intents are written before money may move. Their
+    # existence means a crash-window funding action may have started
+    # even if canonical state is still OFFERED.
+    #
+    # A confirmed funding resolves itself. Anything else refuses by
+    # default, so an orphan cannot silently block refresh forever: the
+    # operator is given an explicit, deliberate way out that they may
+    # use only after verifying no funding was broadcast.
     #
     for chain in ("blake", "btc"):
-        intent = funding_intent_path(
-            swap.swap_id,
+        status = reconcile_funding_intent(
+            swap,
             chain,
         )
 
-        if intent.exists():
-            raise RuntimeError(
-                "SECURITY FAILURE: cannot refresh "
-                f"timeouts while {chain} funding intent exists"
+        if status in ("none", "confirmed"):
+            continue
+
+        if getattr(args, "clear_stale_intent", False):
+            if status == "pending":
+                raise RuntimeError(
+                    "SECURITY FAILURE: refusing to clear the "
+                    f"{chain} funding intent: a funding broadcast is "
+                    "still pending. Let it confirm or be replaced first."
+                )
+
+            clear_funding_intent(swap.swap_id, chain)
+
+            print(
+                "CLEARED STALE FUNDING INTENT:",
+                chain.upper(),
+                f"({status})",
             )
+            continue
+
+        raise RuntimeError(
+            "SECURITY FAILURE: cannot refresh timeouts while a "
+            f"{chain} funding intent exists ({status}). If you have "
+            "verified that no funding transaction was broadcast, "
+            "re-run with --clear-stale-intent."
+        )
 
     original_swap_id = swap.swap_id
     original_secret = swap.secret_hex
@@ -2688,7 +5440,7 @@ def command_refresh_timeouts(args):
 
     policy = TimeoutPolicy()
 
-    plan = build_timeout_plan(
+    plan = build_proposal_timeout_plan(
         btc_height=btc_height,
         blake_height=blake_height,
         policy=policy,
@@ -2824,6 +5576,11 @@ def command_show(args):
 
 
 def command_advance(args):
+    if os.environ.get("BLAKE_SWAP_TEST_MODE") != "1":
+        raise RuntimeError(
+            "advance is available only in BLAKE_SWAP_TEST_MODE=1"
+        )
+
     swap = load_swap(
         args.swap_id,
         role=args.role,
@@ -2886,16 +5643,39 @@ def message_path(swap_id, message_type):
     )
 
 
+def _wire_view(message):
+    """
+    The wire fields of a message, without engine-internal annotations.
+
+    Receive paths attach the authenticated sender identity as
+    `_nostr_pubkey`, and the FILE envelope mirrors that. Those keys are
+    engine bookkeeping rather than protocol content, so the canonical
+    schema is applied to the message without them. A key is internal
+    exactly when it begins with an underscore, and no wire field does.
+    """
+    return {
+        key: value
+        for key, value in message.items()
+        if not key.startswith("_")
+    }
+
+
 def validate_transport_message(
     swap_id,
     message_type,
     message,
+    *,
+    allow_internal=False,
 ):
     """
     Validation shared by every transport backend.
 
     In particular, Alice's original secret S must never
     travel through the coordination layer.
+
+    `allow_internal` is set only by the receive path, where the transport
+    has already attached the authenticated sender. On the send path it
+    stays false, so an internal annotation can never be transmitted.
     """
 
     if message.get("type") != message_type:
@@ -2912,6 +5692,40 @@ def validate_transport_message(
         raise RuntimeError(
             "SECURITY FAILURE: refusing to transport secret_hex"
         )
+
+    #
+    # The canonical schema is authoritative for settlement messages.
+    #
+    # Checking the name `secret_hex` only catches a top-level key with
+    # exactly that name: a nested or renamed field would pass. The schema
+    # rejects *unknown fields*, so running it here enforces the invariant
+    # by shape rather than by one key name, and it means the engine and
+    # the wire specification cannot drift apart without a test failing.
+    #
+    # The explicit check above is kept as defence in depth, and because
+    # it reports a SECURITY FAILURE rather than a schema error.
+    #
+    if message_type in swap_wire.SETTLEMENT_TYPES:
+        internal = sorted(
+            key for key in message if key.startswith("_")
+        )
+
+        if internal and not allow_internal:
+            raise RuntimeError(
+                "SECURITY FAILURE: refusing to transmit engine-internal "
+                f"field(s) {internal} on the wire"
+            )
+
+        try:
+            swap_wire.validate_message(
+                _wire_view(message),
+                expected_type=message_type,
+            )
+        except swap_wire.WireError as e:
+            raise RuntimeError(
+                f"SECURITY FAILURE: {message_type} message does not "
+                f"satisfy the canonical wire schema: {e}"
+            ) from e
 
 
 def file_send_message(
@@ -2938,13 +5752,15 @@ def file_send_message(
         "message": message,
     }
 
-    with open(path, "w") as f:
-        json.dump(
-            envelope,
-            f,
-            indent=2,
-            sort_keys=True,
-        )
+    #
+    # A transport spool rather than protocol state: the message can be
+    # re-sent, so the rename does not need to be durable. It does need to
+    # be atomic, so the peer never reads half an envelope.
+    #
+    atomic_write_json(
+        path,
+        envelope,
+    )
 
     return path
 
@@ -3029,9 +5845,9 @@ if not NOSTR_RELAYS:
         "No Nostr relays configured"
     )
 
-# Transitional compatibility:
-# reads still use the first relay.
-NOSTR_RELAY = NOSTR_RELAYS[0]
+# Transitional compatibility: the *legacy environment variable*
+# BLAKE_SWAP_NOSTR_RELAY is still honoured above, but reads always use
+# every configured relay.
 
 
 def nostr_private_key_hex():
@@ -3190,6 +6006,143 @@ def verify_nostr_event(event):
             "Nostr Schnorr signature verification failed"
         )
 
+    #
+    # A valid signature proves authorship, not timeliness. Retrieval
+    # selects the latest event by (created_at, id), so an event dated far
+    # in the future would otherwise win every comparison and could be
+    # treated as permanently fresh. Bound the tolerated clock skew.
+    #
+    try:
+        created_at = int(event["created_at"])
+    except (TypeError, ValueError):
+        raise RuntimeError(
+            "Nostr event created_at is not an integer"
+        ) from None
+
+    if created_at > int(time.time()) + FUTURE_SKEW_SECONDS:
+        raise RuntimeError(
+            "Nostr event created_at is too far in the future "
+            f"(skew limit {FUTURE_SKEW_SECONDS}s)"
+        )
+
+
+NOSTR_ENCRYPTION_TAG = "nip44_v2"
+
+#
+# Coordination content is plaintext by default. The protocol does not
+# depend on transport confidentiality -- S never travels, and every fact a
+# message carries is re-verified against a chain -- so encryption is an
+# opt-in that shields the metadata as well.
+#
+# Set BLAKE_SWAP_NOSTR_ENCRYPTION=nip44_v2 on BOTH participants to enable
+# it. A participant that requires encryption refuses a plaintext
+# coordination message rather than accepting a downgrade, and a
+# participant that does not understand encryption refuses an event that
+# declares it rather than guessing at it.
+#
+NOSTR_ENCRYPTION_MODES = ("off", NOSTR_ENCRYPTION_TAG)
+
+#
+# Which settlement messages can be encrypted. The `offer` is first
+# contact: at the moment it is published the maker does not yet know the
+# taker's identity, and NIP-44 is pairwise by construction, so there is no
+# key to encrypt it to. It is also public coordination data by nature --
+# the announcement is the ask. Everything after first contact is pairwise
+# and is encrypted when the mode is on.
+#
+NOSTR_ENCRYPTABLE_TYPES = tuple(
+    sorted(swap_wire.SETTLEMENT_TYPES - {"offer"})
+)
+
+
+def nostr_encryption_required(message_type):
+    """
+    Whether this message must be encrypted in the current mode.
+
+    The offer is exempt in both directions: it cannot be encrypted on
+    send, and it must still be readable on receipt, or two participants
+    could never meet.
+    """
+
+    return (
+        nostr_encryption_enabled()
+        and message_type in NOSTR_ENCRYPTABLE_TYPES
+    )
+
+
+def nostr_encryption_mode():
+    """The configured coordination-confidentiality mode."""
+
+    raw = os.environ.get(
+        "BLAKE_SWAP_NOSTR_ENCRYPTION",
+        "off",
+    ).strip().lower()
+
+    if raw in ("", "0", "false", "no"):
+        raw = "off"
+
+    if raw not in NOSTR_ENCRYPTION_MODES:
+        raise RuntimeError(
+            "BLAKE_SWAP_NOSTR_ENCRYPTION must be one of "
+            f"{', '.join(NOSTR_ENCRYPTION_MODES)}"
+        )
+
+    return raw
+
+
+def nostr_encryption_enabled():
+    return nostr_encryption_mode() == NOSTR_ENCRYPTION_TAG
+
+
+def nostr_event_encryption(event):
+    """
+    The encryption a coordination event declares, or None.
+
+    The tag is inside the signed event, so a relay cannot add or remove
+    it without invalidating the signature.
+    """
+
+    for tag in event.get("tags", []):
+        if (
+            isinstance(tag, list)
+            and len(tag) >= 2
+            and tag[0] == "encryption"
+        ):
+            return tag[1]
+
+    return None
+
+
+def nostr_event_message_type(event):
+    """
+    The coordination message type an event declares.
+
+    Read from the signed `type` tag rather than from the content, because
+    the content may be encrypted and therefore unreadable until the right
+    key is known.
+    """
+
+    for tag in event.get("tags", []):
+        if (
+            isinstance(tag, list)
+            and len(tag) >= 2
+            and tag[0] == "type"
+        ):
+            return tag[1]
+
+    return None
+
+
+def nostr_conversation_key(peer_pubkey):
+    """The conversation key for one peer, from our own Nostr key."""
+
+    import nip44
+
+    return nip44.conversation_key(
+        nostr_private_key_hex(),
+        peer_pubkey,
+    )
+
 
 def build_nostr_event(
     swap_id,
@@ -3271,15 +6224,58 @@ def build_nostr_event(
         sort_keys=True,
     )
 
+    tags = [
+        ["t", "blake-swap"],
+        ["d", swap_id],
+        ["type", message_type],
+    ]
+
+    if nostr_encryption_required(message_type):
+        #
+        # Settlement coordination is encrypted when the mode is on. A
+        # plaintext message would be a downgrade of our own making, and a
+        # peer in encrypted mode refuses it, so there is no useful
+        # fallback here: fail closed instead.
+        #
+        if current_role is None:
+            raise RuntimeError(
+                "SECURITY FAILURE: cannot encrypt a coordination message "
+                "without knowing the local protocol role"
+            )
+
+        local = load_swap(
+            swap_id,
+            role=current_role,
+        )
+
+        peer_field = (
+            "nostr_bob_pub"
+            if current_role == "alice"
+            else "nostr_alice_pub"
+        )
+
+        peer_pubkey = getattr(local, peer_field, None)
+
+        if not peer_pubkey:
+            raise RuntimeError(
+                "SECURITY FAILURE: no pinned counterparty Nostr identity "
+                "to encrypt to"
+            )
+
+        import nip44
+
+        content = nip44.encrypt(
+            content,
+            nostr_conversation_key(peer_pubkey),
+        )
+
+        tags.append(["encryption", NOSTR_ENCRYPTION_TAG])
+
     event = {
         "pubkey": pubkey_hex,
         "created_at": int(time.time()),
         "kind": 1,
-        "tags": [
-            ["t", "blake-swap"],
-            ["d", swap_id],
-            ["type", message_type],
-        ],
+        "tags": tags,
         "content": content,
     }
 
@@ -3342,16 +6338,91 @@ async def nostr_publish_event_to_relay(
             ):
                 return {
                     "relay": relay,
-                    "accepted": bool(
-                        response[2]
-                    ),
+                    "accepted": response[2] is True,
                     "auth_required": False,
                     "message": response,
                 }
 
 
+def max_nostr_event_bytes():
+    """
+    The largest serialized event this engine will publish.
+
+    Relays enforce their own limits, advertised in NIP-11 as
+    `max_message_length`, and the useful range across public relays is
+    wide. This is deliberately not an attempt to match any particular
+    relay: it is a bound the engine applies before handing an event to a
+    network it does not control, so that a runaway `content` field is
+    refused here with a clear message instead of being rejected by
+    whichever relay happens to be strictest, after seven others accepted
+    it.
+
+    A settlement or market message is a few kilobytes, so the default
+    leaves more than an order of magnitude of headroom. Override with
+    BLAKE_SWAP_MAX_EVENT_BYTES.
+    """
+    default = 64 * 1024
+
+    raw = os.environ.get(
+        "BLAKE_SWAP_MAX_EVENT_BYTES",
+        "",
+    ).strip()
+
+    if not raw:
+        return default
+
+    try:
+        value = int(raw)
+    except ValueError as e:
+        raise RuntimeError(
+            "BLAKE_SWAP_MAX_EVENT_BYTES must be an integer"
+        ) from e
+
+    if value < 1024:
+        raise RuntimeError(
+            "BLAKE_SWAP_MAX_EVENT_BYTES must be at least 1024"
+        )
+
+    return value
+
+
+def require_publishable_event_size(event):
+    """
+    Refuse to publish an event larger than the configured bound.
+
+    Returns the serialized size in bytes. Raises before any signature
+    verification, caching or network work, so an oversized event costs
+    nothing and cannot be half-published.
+    """
+    size = len(
+        json.dumps(
+            event,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    )
+
+    limit = max_nostr_event_bytes()
+
+    if size > limit:
+        raise RuntimeError(
+            f"Refusing to publish a {size}-byte Nostr event: "
+            f"the limit is {limit} bytes "
+            f"(BLAKE_SWAP_MAX_EVENT_BYTES)"
+        )
+
+    return size
+
+
 async def nostr_publish_event(event):
     import asyncio
+
+    #
+    # Bound the event first. An event too large for the relays must be
+    # refused by the engine, before it is cached or offered to any of
+    # them.
+    #
+    require_publishable_event_size(event)
 
     #
     # Preserve our own exact signed event before
@@ -3598,28 +6669,35 @@ async def nostr_fetch_message(
             ):
                 continue
 
-            message = json.loads(
-                event["content"]
-            )
-
-            if message.get("swap_id") != swap_id:
-                continue
-
-            if message.get("type") != message_type:
-                continue
-
-            valid.append(
-                (
-                    event["created_at"],
-                    event["id"],
-                    event["pubkey"],
-                    message,
-                )
-            )
-
         except Exception:
             # Relays and relay contents are untrusted.
             continue
+
+        #
+        # Content decoding is deliberately OUTSIDE the skip-guard above.
+        # A declared encryption that cannot be honoured -- an encrypted
+        # message for a plaintext participant, a downgrade, an untagged
+        # payload -- is a security condition, not a relay artefact, and
+        # swallowing it into "no valid message matched" would hide the
+        # very thing the mode exists to detect.
+        #
+        message = decode_coordination_content(
+            event,
+            swap_id=swap_id,
+            message_type=message_type,
+        )
+
+        if message is None:
+            continue
+
+        valid.append(
+            (
+                event["created_at"],
+                event["id"],
+                event["pubkey"],
+                message,
+            )
+        )
 
     if not valid:
         raise RuntimeError(
@@ -3646,6 +6724,110 @@ async def nostr_fetch_message(
     )
 
     return message, event_id, signer_pubkey
+
+
+def decode_coordination_content(event, *, swap_id, message_type):
+    """
+    The coordination message inside a verified event.
+
+    Returns the message dict, or None when the event is simply not the
+    one being looked for (a different swap or type, or content that does
+    not parse). Raises when the *declared* encryption cannot be honoured,
+    because that is a security condition rather than a relay artefact:
+
+      * the event declares `nip44_v2` and we cannot read it;
+      * the event looks encrypted but declares nothing, while we require
+        encryption;
+      * the event is plaintext while we require encryption (a downgrade).
+    """
+
+    #
+    # Filter by the event's own signed type FIRST. The encryption policy
+    # is keyed on the message type being looked for, and applying it
+    # before this filter would make an unrelated plaintext event (an
+    # `offer`, say) look like a downgrade of an `accept`.
+    #
+    if nostr_event_message_type(event) != message_type:
+        return None
+
+    declared = nostr_event_encryption(event)
+    raw = event.get("content")
+
+    if not isinstance(raw, str):
+        return None
+
+    if declared is not None:
+        if declared != NOSTR_ENCRYPTION_TAG:
+            raise RuntimeError(
+                "SECURITY FAILURE: coordination event declares an "
+                f"unsupported encryption {declared!r}"
+            )
+
+        if not nostr_encryption_enabled():
+            raise RuntimeError(
+                "SECURITY FAILURE: coordination event is encrypted but "
+                "BLAKE_SWAP_NOSTR_ENCRYPTION is not enabled; refusing to "
+                "guess at its content"
+            )
+
+        import nip44
+
+        try:
+            plaintext = nip44.decrypt(
+                raw,
+                nostr_conversation_key(event["pubkey"]),
+            )
+        except nip44.Nip44Error as e:
+            raise RuntimeError(
+                "SECURITY FAILURE: coordination event declares "
+                f"{NOSTR_ENCRYPTION_TAG} but did not decrypt: {e}"
+            ) from e
+
+        try:
+            message = json.loads(plaintext)
+        except Exception as e:
+            raise RuntimeError(
+                "SECURITY FAILURE: decrypted coordination content is not "
+                f"a JSON message: {e}"
+            ) from e
+
+    else:
+        import nip44
+
+        if nip44.looks_encrypted(raw):
+            #
+            # A payload with no `encryption` tag. Either the sender is
+            # misconfigured or something is stripping the tag; both are
+            # refused rather than treated as plaintext.
+            #
+            raise RuntimeError(
+                "SECURITY FAILURE: coordination content looks like a "
+                f"{NOSTR_ENCRYPTION_TAG} payload but carries no "
+                "encryption tag"
+            )
+
+        if nostr_encryption_required(message_type):
+            raise RuntimeError(
+                "SECURITY FAILURE: refusing a plaintext coordination "
+                f"event while BLAKE_SWAP_NOSTR_ENCRYPTION={NOSTR_ENCRYPTION_TAG} "
+                "is required (downgrade attempt)"
+            )
+
+        try:
+            message = json.loads(raw)
+        except Exception:
+            return None
+
+    if not isinstance(message, dict):
+        return None
+
+    if message.get("swap_id") != swap_id:
+        return None
+
+    if message.get("type") != message_type:
+        return None
+
+    return message
 
 
 def nostr_send_message(
@@ -3825,6 +7007,7 @@ def receive_message(
         swap_id,
         message_type,
         message,
+        allow_internal=True,
     )
 
     return message, location
@@ -3841,12 +7024,16 @@ def command_publish_offer(args):
         swap.blake_alice_pub = get_wallet_pubkey(
             blake_cli,
             BLAKE_WALLET,
+            swap=swap,
+            key_field="blake_alice_pub",
         )
 
     if not swap.btc_alice_pub:
         swap.btc_alice_pub = get_wallet_pubkey(
             btc_cli,
             BTC_WALLET,
+            swap=swap,
+            key_field="btc_alice_pub",
         )
 
     save_swap(
@@ -3857,7 +7044,9 @@ def command_publish_offer(args):
     message = {
         "type": "offer",
         "swap_id": swap.swap_id,
-        "blake_amount": str(swap.blake_amount),
+        "blake_amount": format_blake_amount(
+            swap.blake_amount_base_units
+        ),
         "btc_sats": swap.btc_sats,
         "secret_hash": swap.secret_hash,
         "btc_timeout": swap.btc_timeout,
@@ -4187,6 +7376,25 @@ def command_accept_offer(args):
     # In that case, constrain the Nostr query itself
     # to that exact signer instead of accepting an
     # arbitrary first-contact offer.
+    #
+    # Over Nostr, an unpinned author means accepting whichever signed
+    # offer the relay happens to return first — a public-relay peer
+    # could supply it. That must be chosen explicitly, not reached by
+    # omission. FILE transport is local and asserted rather than
+    # authenticated, so the requirement does not apply there.
+    #
+    if (
+        TRANSPORT == "nostr"
+        and expected_alice_pub is None
+        and not getattr(args, "allow_unpinned_author", False)
+    ):
+        raise RuntimeError(
+            "SECURITY FAILURE: accepting an offer over Nostr requires "
+            "the expected Alice identity. Pass --expected-alice-pub, or "
+            "pass --allow-unpinned-author to accept whichever author "
+            "the relay returns."
+        )
+
     if (
         TRANSPORT == "nostr"
         and expected_alice_pub is not None
@@ -4269,7 +7477,7 @@ def command_accept_offer(args):
         state=State.OFFERED.value,
         created_at=message["created_at"],
 
-        blake_amount=float(
+        blake_amount_base_units=blake_base_units(
             message["blake_amount"]
         ),
         btc_sats=message["btc_sats"],
@@ -4325,11 +7533,15 @@ def command_accept_offer(args):
     swap.blake_bob_pub = get_wallet_pubkey(
         blake_cli,
         BLAKE_WALLET,
+        swap=swap,
+        key_field="blake_bob_pub",
     )
 
     swap.btc_bob_pub = get_wallet_pubkey(
         btc_cli,
         BTC_WALLET,
+        swap=swap,
+        key_field="btc_bob_pub",
     )
 
     actual_bob_pub = current_nostr_pubkey()
@@ -4553,8 +7765,6 @@ def command_publish_blake_funded(args):
     print("PASS: secret_hex was NOT published")
 
 def command_receive_blake_funded(args):
-    assert_no_walletoldsigs()
-
     swap = load_swap(
         args.swap_id,
         role="bob",
@@ -4592,11 +7802,9 @@ def command_receive_blake_funded(args):
             "secret_hash mismatch"
         )
 
-    if Decimal(
+    if blake_base_units(
         message["blake_amount"]
-    ) != Decimal(
-        str(swap.blake_amount)
-    ):
+    ) != swap.blake_amount_base_units:
         raise ValueError(
             "BLAKE amount mismatch"
         )
@@ -4745,21 +7953,17 @@ def command_receive_blake_funded(args):
             "the announced funding transaction"
         )
 
+    verify_confirmed_funding_anchor(
+        swap,
+        "blake",
+        swap.blake_funding_txid,
+        swap.blake_funding_vout,
+        funding_blockhash,
+    )
+
     swap.blake_funding_blockhash = (
         funding_blockhash
     )
-
-    if unified_sighash_required():
-        funding_tx = blake_cli(
-            "getrawtransaction",
-            swap.blake_funding_txid,
-            True,
-            funding_blockhash,
-        )
-        require_funding_signature_type(
-            funding_tx,
-            unified=True,
-        )
 
     swap.transition(
         State.BLAKE_FUNDED
@@ -4819,12 +8023,26 @@ def verify_blake_contract(swap, verbose=True):
         .get("address")
     )
 
-    if abs(
-        actual_amount - swap.blake_amount
-    ) > 0.00000001:
+    #
+    # Compare base units exactly. A tolerance is the wrong instrument
+    # here: it accepts a chain output that is a different amount from the
+    # one the offer, the message and this record all claim, and 1e-8 of a
+    # BLAKE is still a real (if small) quantity. The node reports the
+    # output value as a decimal string, so the conversion is exact.
+    #
+    try:
+        actual_base_units = blake_base_units(actual_amount)
+    except ValueError as e:
         raise RuntimeError(
-            f"Wrong BLAKE amount: expected "
-            f"{swap.blake_amount}, found {actual_amount}"
+            f"BLAKE funding output has an unrepresentable amount: {e}"
+        ) from e
+
+    if actual_base_units != swap.blake_amount_base_units:
+        raise RuntimeError(
+            "Wrong BLAKE amount: expected "
+            f"{format_blake_amount(swap.blake_amount_base_units)} "
+            f"({swap.blake_amount_base_units} base units), found "
+            f"{actual_amount}"
         )
 
     if actual_address != expected_address:
@@ -4941,32 +8159,68 @@ def command_verify_btc(args):
     )
 
 def read_compact_size(buf, pos):
+    """
+    Decode one Bitcoin CompactSize integer.
+
+    Bounds-checked and minimality-checked: a truncated or non-canonical
+    buffer raises a clean ValueError rather than an IndexError or a
+    silent short read. Bitcoin Core's own PSBT parser likewise rejects
+    non-minimal encodings.
+    """
+    if pos < 0 or pos >= len(buf):
+        raise ValueError(
+            "malformed PSBT: compact-size read past end of buffer"
+        )
+
     first = buf[pos]
     pos += 1
 
     if first < 253:
         return first, pos
 
-    if first == 253:
-        return (
-            int.from_bytes(buf[pos:pos+2], "little"),
-            pos + 2,
+    width = {
+        253: 2,
+        254: 4,
+        255: 8,
+    }[first]
+
+    if pos + width > len(buf):
+        raise ValueError(
+            "malformed PSBT: truncated compact-size integer"
         )
 
-    if first == 254:
-        return (
-            int.from_bytes(buf[pos:pos+4], "little"),
-            pos + 4,
-        )
-
-    return (
-        int.from_bytes(buf[pos:pos+8], "little"),
-        pos + 8,
+    value = int.from_bytes(
+        buf[pos:pos + width],
+        "little",
     )
+
+    minimum = {
+        2: 253,
+        4: 0x10000,
+        8: 0x100000000,
+    }[width]
+
+    if value < minimum:
+        raise ValueError(
+            "malformed PSBT: non-minimal compact-size encoding"
+        )
+
+    return value, pos + width
 
 
 def find_map_end(buf, pos):
+    """
+    Return the offset of the 0x00 terminator of the map at `pos`.
+
+    Bounds-checked: a map that runs past the end of the buffer is a
+    malformed PSBT, not an infinite loop or an IndexError.
+    """
     while True:
+        if pos < 0 or pos >= len(buf):
+            raise ValueError(
+                "malformed PSBT: map is not terminated"
+            )
+
         keylen, p = read_compact_size(buf, pos)
 
         if keylen == 0:
@@ -4974,11 +8228,29 @@ def find_map_end(buf, pos):
 
         pos = p + keylen
 
+        if pos >= len(buf):
+            raise ValueError(
+                "malformed PSBT: key runs past end of buffer"
+            )
+
         vallen, p = read_compact_size(buf, pos)
         pos = p + vallen
 
 
-def add_sha256_preimage(psbt_b64, hash_hex, secret_hex):
+def add_sha256_preimage(
+    psbt_b64,
+    hash_hex,
+    secret_hex,
+    input_index=0,
+):
+    """
+    Add a BIP174 PSBT_IN_SHA256 record (the HTLC preimage) to a PSBT.
+
+    Only input 0 is supported, because every settlement transaction this
+    implementation builds has exactly one input. The restriction is
+    enforced so a future multi-input settlement cannot silently annotate
+    the wrong input.
+    """
     h = bytes.fromhex(hash_hex)
     secret = bytes.fromhex(secret_hex)
 
@@ -4999,6 +8271,21 @@ def add_sha256_preimage(psbt_b64, hash_hex, secret_hex):
 
     if raw[:5] != b"psbt\xff":
         raise ValueError("not a PSBT")
+
+    #
+    # This inserts into the FIRST input map only. Every settlement
+    # transaction this implementation builds has exactly one input, so
+    # that is correct today, but the assumption is enforced rather than
+    # implied: a future multi-input settlement must implement
+    # input-index selection explicitly instead of silently annotating
+    # the wrong input.
+    #
+    if input_index != 0:
+        raise NotImplementedError(
+            "PSBT hashlock injection only supports input 0; "
+            f"requested input {input_index}. Settlement PSBTs are "
+            "single-input by construction."
+        )
 
     global_end = find_map_end(raw, 5)
 
@@ -5052,6 +8339,8 @@ def command_verify_blake(args):
 
 @serialized_funding("btc")
 def command_fund_btc(args):
+    guard_mainnet_spend(args.swap_id)
+
     swap = load_swap(
         args.swap_id,
         role="bob",
@@ -5134,6 +8423,12 @@ def command_fund_btc(args):
             "will not fund it again"
         )
     else:
+        #
+        # Same as the BLAKE side: the watch-only record is written before
+        # funds may move, and its failure is reported rather than fatal.
+        #
+        report_watch_only_import(swap, "btc")
+
         # Persist intent before funds may move.
         write_funding_intent(
             swap,
@@ -5142,12 +8437,24 @@ def command_fund_btc(args):
             swap.btc_sats,
         )
 
-        funding_target = btc_funding_fee_target_blocks()
+        funding_target = funding_fee_target_blocks("btc")
 
         print(
             "Bitcoin funding confirmation target:",
             funding_target,
             "block(s)",
+        )
+
+        funding_rate, funding_rate_source = funding_fee_rate(
+            btc_cli,
+            "btc",
+        )
+
+        print(
+            "Bitcoin funding fee rate:",
+            funding_rate,
+            "sat/vB",
+            f"({funding_rate_source})",
         )
 
         txid = btc_cli(
@@ -5158,9 +8465,20 @@ def command_fund_btc(args):
             "",
             "false",
             "true",
-            str(funding_target),
-            "conservative",
+            "null",
+            "unset",
+            "null",
+            str(funding_rate),
             wallet=BTC_WALLET,
+        )
+
+        #
+        # Money may now have moved, but the outpoint is not yet durable.
+        # This is the exact crash window the funding-intent file exists
+        # to cover, so expose it to the crash-recovery tests.
+        #
+        protocol_failpoint(
+            "after-btc-funding-broadcast-before-outpoint-record"
         )
 
         contract_vout, blockhash = (
@@ -5226,6 +8544,14 @@ def command_fund_btc(args):
             "active-chain confirmation."
         )
         return
+
+    verify_confirmed_funding_anchor(
+        swap,
+        "btc",
+        txid,
+        contract_vout,
+        blockhash,
+    )
 
     swap.btc_funding_txid = txid
     swap.btc_funding_vout = contract_vout
@@ -5472,21 +8798,17 @@ def command_receive_btc_funded(args):
             "the announced funding transaction"
         )
 
+    verify_confirmed_funding_anchor(
+        swap,
+        "btc",
+        swap.btc_funding_txid,
+        swap.btc_funding_vout,
+        funding_blockhash,
+    )
+
     swap.btc_funding_blockhash = (
         funding_blockhash
     )
-
-    if unified_sighash_required():
-        funding_tx = btc_cli(
-            "getrawtransaction",
-            swap.btc_funding_txid,
-            True,
-            funding_blockhash,
-        )
-        require_funding_signature_type(
-            funding_tx,
-            unified=False,
-        )
 
     swap.transition(
         State.BTC_FUNDED
@@ -5649,30 +8971,13 @@ def command_receive_blake_claimed(args):
                 "message for an already-recorded claim"
             )
 
-    # Alice independently asks her BLAKE node for the exact
-    # transaction Bob announced.
-    tx = blake_cli(
-        "getrawtransaction",
+    verify_announced_settlement(
+        swap,
+        "blake",
         incoming_txid,
-        True,
         incoming_blockhash,
+        "claim",
     )
-
-    spends_htlc = False
-
-    for vin in tx.get("vin", []):
-        if (
-            vin.get("txid") == swap.blake_funding_txid
-            and vin.get("vout") == swap.blake_funding_vout
-        ):
-            spends_htlc = True
-            break
-
-    if not spends_htlc:
-        raise RuntimeError(
-            "BLAKE claim transaction does not "
-            "spend expected HTLC"
-        )
 
     if duplicate_claim:
         print()
@@ -5870,6 +9175,7 @@ def build_dynamic_settlement_spend(
     cli,
     input_sats,
     build_finalized,
+    fee_rate=None,
 ):
     """
     Build a finalized HTLC spend whose actual vsize agrees with
@@ -5877,16 +9183,41 @@ def build_dynamic_settlement_spend(
 
     build_finalized(fee_sats) must return fully finalized raw hex.
     It must not broadcast.
+
+    `fee_rate` is the `--fee-rate` parameter, in sat/vB. It outranks
+    every environment knob, including the exact-satoshis override: a
+    parameter is this invocation's instruction, and the environment is
+    the host's standing default.
     """
     input_sats = int(input_sats)
 
-    override = settlement_fee_override_sats(chain)
+    #
+    # A parameter outranks the environment, so the exact-satoshis
+    # variable is not even consulted when `--fee-rate` was given. If an
+    # operator has set it -- typically as an emergency -- say that it was
+    # passed over, because a silently ignored override is worse than no
+    # override at all.
+    #
+    if fee_rate is not None:
+        sats_name = settlement_fee_sats_env_name(chain)
+        env_sats = settlement_fee_override_sats(chain)
+
+        if env_sats is not None:
+            print(
+                f"NOTE: {sats_name}={env_sats} is overridden by "
+                f"--fee-rate {fee_rate} sat/vB"
+            )
+
+        override = None
+    else:
+        override = settlement_fee_override_sats(chain)
 
     if override is not None:
         enforce_fee_cap(
             override,
             input_sats,
             max_percent=settlement_fee_cap_percent(),
+            absolute_cap_sats=settlement_fee_absolute_cap_sats(),
         )
 
         tx_hex = build_finalized(override)
@@ -5903,20 +9234,13 @@ def build_dynamic_settlement_spend(
             "source": "override",
         }
 
-    estimate = cli(
-        "estimatesmartfee",
-        settlement_fee_target_blocks(),
-    )
+    rate, rate_source = settlement_fee_rate(cli, chain, fee_rate)
 
-    mempool = cli(
-        "getmempoolinfo"
-    )
-
-    rate = choose_fee_rate_sat_vb(
-        estimate,
-        mempool,
-        multiplier=settlement_fee_multiplier(),
-    )
+    if rate_source != "dynamic":
+        print(
+            f"Settlement fee rate: {rate} sat/vB "
+            f"(from {rate_source})"
+        )
 
     # Start deliberately small. The provisional transaction is
     # never broadcast; it exists only to measure the real witness.
@@ -5927,6 +9251,7 @@ def build_dynamic_settlement_spend(
             fee_sats,
             input_sats,
             max_percent=settlement_fee_cap_percent(),
+            absolute_cap_sats=settlement_fee_absolute_cap_sats(),
         )
 
         tx_hex = build_finalized(fee_sats)
@@ -5941,15 +9266,34 @@ def build_dynamic_settlement_spend(
             required_fee,
             input_sats,
             max_percent=settlement_fee_cap_percent(),
+            absolute_cap_sats=settlement_fee_absolute_cap_sats(),
+            vsize=vsize,
         )
 
-        if required_fee == fee_sats:
+        #
+        # Converged, or already over the requirement.
+        #
+        # Comparing for equality is not enough. The fee required by a
+        # transaction is measured *from* that transaction, and a change
+        # output appearing or disappearing across the dust threshold makes
+        # vsize a decreasing step function of the fee: paying more can
+        # remove the output, which lowers the requirement, which puts the
+        # output back. That two-cycle never reaches equality, and the
+        # builder used to give up after eight attempts -- a happy-path
+        # settlement failure with nothing wrong on either chain.
+        #
+        # The transaction being returned is the one that was measured, so
+        # its fee covers its own requirement even when the requirement is
+        # now a satoshi or two lower. Paying the larger of the two is what
+        # any wallet does; the cap above still bounds it.
+        #
+        if required_fee <= fee_sats:
             return {
                 "hex": tx_hex,
                 "fee_sats": fee_sats,
                 "vsize": vsize,
                 "rate_sat_vb": rate,
-                "source": "dynamic",
+                "source": rate_source,
             }
 
         fee_sats = required_fee
@@ -5962,6 +9306,7 @@ def build_dynamic_settlement_spend(
 
 @serialized_funding("blake")
 def command_claim_blake(args):
+    guard_mainnet_spend(args.swap_id)
 
     swap = load_swap(
         args.swap_id,
@@ -5997,6 +9342,17 @@ def command_claim_blake(args):
         )
 
     #
+    # A recorded BLAKE claim, including one remembered across a reorg,
+    # is recovery of a preimage that was already published. A new claim
+    # reads the BLAKE height itself and refuses inside the margin.
+    #
+    if (
+        not swap.blake_claim_txid
+        and not swap.blake_reorg_claim_txid
+    ):
+        require_claim_margin("blake", swap.blake_timeout)
+
+    #
     # Knowing S is not sufficient. Before Bob moves BLAKE,
     # the Bitcoin spend which revealed S must still be
     # confirmed on Bitcoin's active chain.
@@ -6004,6 +9360,121 @@ def command_claim_blake(args):
     verify_confirmed_btc_claim_for_blake(
         swap
     )
+
+    #
+    # A final claim may have been rolled out of the active chain, removed
+    # from the mempool, and then later resurrected by the signing wallet.
+    # The reorg rollback deliberately remembers that exact txid without
+    # treating it as authoritative settlement.
+    #
+    if swap.blake_reorg_claim_txid:
+        prior_txid = swap.blake_reorg_claim_txid
+
+        entry = transaction_in_mempool(
+            blake_cli,
+            prior_txid,
+        )
+
+        if entry is not None:
+            prior_tx = blake_cli(
+                "getrawtransaction",
+                prior_txid,
+                True,
+            )
+
+            branch = classify_htlc_spend(
+                prior_tx,
+                swap.blake_funding_txid,
+                swap.blake_funding_vout,
+                swap.secret_hash,
+            )
+
+            if branch != "claim":
+                raise RuntimeError(
+                    "SECURITY FAILURE: reorged BLAKE claim txid "
+                    "reappeared in mempool using the wrong branch"
+                )
+
+            swap.blake_claim_txid = prior_txid
+            swap.blake_claim_blockhash = None
+            swap.blake_reorg_claim_txid = None
+
+            save_swap(
+                swap,
+                role="bob",
+            )
+
+            print()
+            print("BLAKE CLAIM PENDING AFTER REORG")
+            print("===============================")
+            print("txid:  ", prior_txid)
+            print("block:  pending")
+            print("state: ", swap.state)
+            print()
+            print(
+                "PASS: exact reorged BLAKE claim "
+                "was recognized after wallet rebroadcast"
+            )
+            return
+
+        #
+        # The prior transaction is no longer visible in mempool.
+        # If durable signed claim material still exists, bind recovery
+        # to the exact reorged txid and rebroadcast that transaction
+        # rather than constructing a replacement.
+        #
+        recovered_reorg = require_recovered_branch(
+            swap,
+            "blake",
+            "claim",
+            recorded_txid_override=prior_txid,
+        )
+
+        if recovered_reorg == "pending":
+            swap.blake_claim_txid = prior_txid
+            swap.blake_claim_blockhash = None
+            swap.blake_reorg_claim_txid = None
+
+            save_swap(
+                swap,
+                role="bob",
+            )
+
+            print()
+            print("BLAKE CLAIM PENDING AFTER REORG")
+            print("===============================")
+            print("txid:  ", prior_txid)
+            print("block:  pending")
+            print("state: ", swap.state)
+            print()
+            print(
+                "PASS: exact reorged BLAKE claim "
+                "was rebroadcast from durable state"
+            )
+            return
+
+        if recovered_reorg is not None:
+            swap.blake_claim_txid = recovered_reorg["txid"]
+            swap.blake_claim_blockhash = recovered_reorg["blockhash"]
+            swap.blake_reorg_claim_txid = None
+
+            save_swap(
+                swap,
+                role="bob",
+            )
+
+            return
+
+        #
+        # No durable exact transaction can be recovered. Only now drop
+        # the hint and permit normal replacement-claim construction.
+        #
+        swap.blake_reorg_claim_txid = None
+
+        save_swap(
+            swap,
+            role="bob",
+        )
 
     recovered = require_recovered_branch(
         swap,
@@ -6057,8 +9528,8 @@ def command_claim_blake(args):
         wallet=BLAKE_WALLET,
     )
 
-    amount = Decimal(
-        str(swap.blake_amount)
+    amount = blake_amount_decimal(
+        swap.blake_amount_base_units
     )
     input_sats = _coin_decimal_to_sats(amount)
 
@@ -6097,14 +9568,10 @@ def command_claim_blake(args):
             json.dumps([desc]),
         )
 
-        signed = blake_cli(
-            "walletprocesspsbt",
+        signed = sign_wallet_psbt(
+            blake_cli,
             psbt,
-            True,
-            "ALL",
-            True,
-            False,
-            wallet=BLAKE_WALLET,
+            BLAKE_WALLET,
         )
 
         # CRITICAL:
@@ -6133,6 +9600,7 @@ def command_claim_blake(args):
         cli=blake_cli,
         input_sats=input_sats,
         build_finalized=build_claim_with_fee,
+        fee_rate=args.fee_rate,
     )
 
     claim_hex = fee_plan["hex"]
@@ -6157,21 +9625,60 @@ def command_claim_blake(args):
     print("source:", fee_plan["source"])
     print()
 
-    txid = blake_cli(
-        "sendrawtransaction",
+    #
+    # Derive and persist the exact transaction identity BEFORE
+    # broadcast.  This closes the crash window between signing and
+    # durable recording: after this save, every retry is bound to this
+    # exact transaction even if sendrawtransaction or the node dies.
+    #
+    decoded_claim = blake_cli(
+        "decoderawtransaction",
         claim_hex,
     )
 
-    # Persist exact broadcast identity before any crash point.
-    # Durable protocol state remains BTC_CLAIMED until the
-    # exact claim is confirmed on the active BLAKE chain.
+    txid = decoded_claim.get("txid")
+
+    if not txid:
+        raise RuntimeError(
+            "Signed BLAKE claim has no decodable txid"
+        )
+
+    actual = classify_htlc_spend(
+        decoded_claim,
+        swap.blake_funding_txid,
+        swap.blake_funding_vout,
+        swap.secret_hash,
+    )
+
+    if actual != "claim":
+        raise RuntimeError(
+            "SECURITY FAILURE: signed BLAKE claim "
+            f"classified as {actual}"
+        )
+
     swap.blake_claim_txid = txid
     swap.blake_claim_blockhash = None
+    swap.blake_claim_hex = claim_hex
 
     save_swap(
         swap,
         role="bob",
     )
+
+    protocol_failpoint(
+        "after_blake_claim_candidate_save_before_broadcast"
+    )
+
+    broadcast_txid = blake_cli(
+        "sendrawtransaction",
+        claim_hex,
+    )
+
+    if broadcast_txid != txid:
+        raise RuntimeError(
+            "SECURITY FAILURE: BLAKE claim broadcast "
+            "returned a different txid"
+        )
 
     _test_crash_after_broadcast("blake-claim-after-broadcast")
 
@@ -6213,6 +9720,10 @@ def command_claim_blake(args):
 
     swap.transition(
         State.BLAKE_CLAIMED
+    )
+
+    protocol_failpoint(
+        "after_blake_claim_confirmation_before_state_save"
     )
 
     save_swap(
@@ -6325,6 +9836,8 @@ def verify_confirmed_btc_refund_for_blake(swap):
 
 @serialized_funding("blake")
 def command_refund_blake(args):
+    guard_mainnet_spend(args.swap_id)
+
     swap = load_swap(
         args.swap_id,
         role="alice",
@@ -6364,6 +9877,121 @@ def command_refund_blake(args):
     if swap.blake_funding_vout is None:
         raise ValueError(
             "Swap has no BLAKE funding vout"
+        )
+
+    #
+    # A final refund may have been rolled out of the active chain,
+    # disappeared from mempool, and later been rebroadcast by the
+    # signing wallet. Recognize that exact prior transaction before
+    # treating the HTLC as unavailable.
+    #
+    if swap.blake_reorg_refund_txid:
+        prior_txid = swap.blake_reorg_refund_txid
+
+        entry = transaction_in_mempool(
+            blake_cli,
+            prior_txid,
+        )
+
+        if entry is not None:
+            prior_tx = blake_cli(
+                "getrawtransaction",
+                prior_txid,
+                True,
+            )
+
+            branch = classify_htlc_spend(
+                prior_tx,
+                swap.blake_funding_txid,
+                swap.blake_funding_vout,
+                swap.secret_hash,
+            )
+
+            if branch != "refund":
+                raise RuntimeError(
+                    "SECURITY FAILURE: reorged BLAKE refund txid "
+                    "reappeared in mempool using the wrong branch"
+                )
+
+            swap.blake_refund_txid = prior_txid
+            swap.blake_refund_blockhash = None
+            swap.blake_reorg_refund_txid = None
+
+            save_swap(
+                swap,
+                role="alice",
+            )
+
+            print()
+            print("BLAKE REFUND PENDING AFTER REORG")
+            print("================================")
+            print("txid:  ", prior_txid)
+            print("block:  pending")
+            print("state: ", swap.state)
+            print()
+            print(
+                "PASS: exact reorged BLAKE refund "
+                "was recognized after wallet rebroadcast"
+            )
+            return
+
+        #
+        # The prior refund is no longer visible in mempool.
+        # If durable signed refund material still exists, bind recovery
+        # to the exact reorged txid and rebroadcast that transaction
+        # rather than constructing a replacement.
+        #
+        recovered_reorg = require_recovered_branch(
+            swap,
+            "blake",
+            "refund",
+            recorded_txid_override=prior_txid,
+        )
+
+        if recovered_reorg == "pending":
+            swap.blake_refund_txid = prior_txid
+            swap.blake_refund_blockhash = None
+            swap.blake_reorg_refund_txid = None
+
+            save_swap(
+                swap,
+                role="alice",
+            )
+
+            print()
+            print("BLAKE REFUND PENDING AFTER REORG")
+            print("================================")
+            print("txid:  ", prior_txid)
+            print("block:  pending")
+            print("state: ", swap.state)
+            print()
+            print(
+                "PASS: exact reorged BLAKE refund "
+                "was rebroadcast from durable state"
+            )
+            return
+
+        if recovered_reorg is not None:
+            swap.blake_refund_txid = recovered_reorg["txid"]
+            swap.blake_refund_blockhash = recovered_reorg["blockhash"]
+            swap.blake_reorg_refund_txid = None
+
+            save_swap(
+                swap,
+                role="alice",
+            )
+
+            return
+
+        #
+        # No durable exact transaction can be recovered. Only now drop
+        # the hint and permit normal replacement-refund construction.
+        #
+        swap.blake_reorg_refund_txid = None
+
+        save_swap(
+            swap,
+            role="alice",
         )
 
     recovered = require_recovered_branch(
@@ -6458,7 +10086,9 @@ def command_refund_blake(args):
         "getblockcount"
     )
 
-    amount = Decimal(str(swap.blake_amount))
+    amount = blake_amount_decimal(
+        swap.blake_amount_base_units
+    )
     input_sats = _coin_decimal_to_sats(amount)
 
     refund_path = (
@@ -6553,14 +10183,10 @@ def command_refund_blake(args):
                 json.dumps([desc]),
             )
 
-            signed = blake_cli(
-                "walletprocesspsbt",
+            signed = sign_refund_psbt(
+                swap,
+                "blake",
                 psbt,
-                True,
-                "ALL",
-                True,
-                False,
-                wallet=BLAKE_WALLET,
             )
 
             finalized = blake_cli(
@@ -6580,6 +10206,7 @@ def command_refund_blake(args):
             cli=blake_cli,
             input_sats=input_sats,
             build_finalized=build_refund_with_fee,
+            fee_rate=args.fee_rate,
         )
 
         refund_hex = fee_plan["hex"]
@@ -6619,21 +10246,60 @@ def command_refund_blake(args):
         print("Refund is correctly timelocked.")
         return
 
-    txid = blake_cli(
-        "sendrawtransaction",
+    #
+    # Derive and persist the exact transaction identity BEFORE
+    # broadcast. This closes the crash window between signing and
+    # durable recording: every retry is now bound to this exact
+    # refund even if sendrawtransaction or the node dies.
+    #
+    decoded_refund = blake_cli(
+        "decoderawtransaction",
         refund_hex,
     )
 
-    # Persist exact broadcast identity before any crash point.
-    # Durable protocol state remains unchanged until the
-    # exact refund is confirmed on the active BLAKE chain.
+    txid = decoded_refund.get("txid")
+
+    if not txid:
+        raise RuntimeError(
+            "Signed BLAKE refund has no decodable txid"
+        )
+
+    actual = classify_htlc_spend(
+        decoded_refund,
+        swap.blake_funding_txid,
+        swap.blake_funding_vout,
+        swap.secret_hash,
+    )
+
+    if actual != "refund":
+        raise RuntimeError(
+            "SECURITY FAILURE: signed BLAKE refund "
+            f"classified as {actual}"
+        )
+
     swap.blake_refund_txid = txid
     swap.blake_refund_blockhash = None
+    swap.blake_refund_hex = refund_hex
 
     save_swap(
         swap,
         role="alice",
     )
+
+    protocol_failpoint(
+        "after_blake_refund_candidate_save_before_broadcast"
+    )
+
+    broadcast_txid = blake_cli(
+        "sendrawtransaction",
+        refund_hex,
+    )
+
+    if broadcast_txid != txid:
+        raise RuntimeError(
+            "SECURITY FAILURE: BLAKE refund broadcast "
+            "returned a different txid"
+        )
 
     _test_crash_after_broadcast("blake-refund-after-broadcast")
 
@@ -6675,6 +10341,10 @@ def command_refund_blake(args):
 
     swap.transition(
         State.BLAKE_REFUNDED
+    )
+
+    protocol_failpoint(
+        "after_blake_refund_confirmation_before_state_save"
     )
 
     save_swap(
@@ -6737,28 +10407,13 @@ def command_receive_btc_refunded(args):
                 "message for an already-recorded refund"
             )
 
-    tx = btc_cli(
-        "getrawtransaction",
+    verify_announced_settlement(
+        swap,
+        "btc",
         txid,
-        True,
         blockhash,
+        "refund",
     )
-
-    spends_htlc = False
-
-    for vin in tx.get("vin", []):
-        if (
-            vin.get("txid") == swap.btc_funding_txid
-            and vin.get("vout") == swap.btc_funding_vout
-        ):
-            spends_htlc = True
-            break
-
-    if not spends_htlc:
-        raise RuntimeError(
-            "BTC refund transaction does not "
-            "spend expected HTLC"
-        )
 
     if duplicate_refund:
         print()
@@ -6961,30 +10616,13 @@ def command_receive_btc_claimed(args):
                 "message for an already-recorded claim"
             )
 
-    # Independently inspect Bitcoin before accepting Alice's
-    # announcement as protocol state.
-    tx = btc_cli(
-        "getrawtransaction",
+    verify_announced_settlement(
+        swap,
+        "btc",
         incoming_txid,
-        True,
         incoming_blockhash,
+        "claim",
     )
-
-    spends_htlc = False
-
-    for vin in tx.get("vin", []):
-        if (
-            vin.get("txid") == swap.btc_funding_txid
-            and vin.get("vout") == swap.btc_funding_vout
-        ):
-            spends_htlc = True
-            break
-
-    if not spends_htlc:
-        raise RuntimeError(
-            "BTC claim transaction does not "
-            "spend expected HTLC"
-        )
 
     if duplicate_claim:
         print()
@@ -7041,6 +10679,8 @@ def command_receive_btc_claimed(args):
 
 @serialized_funding("btc")
 def command_claim_btc(args):
+    guard_mainnet_spend(args.swap_id)
+
     swap = load_swap(args.swap_id, role="alice")
 
     require_local_protocol_role(
@@ -7053,6 +10693,14 @@ def command_claim_btc(args):
         raise ValueError(
             "claim-btc requires state BTC_FUNDED"
         )
+
+    #
+    # A recorded Bitcoin claim is recovery: the preimage is already
+    # public. A new claim reads the Bitcoin height itself and refuses
+    # inside the margin, whichever command reached this function.
+    #
+    if not swap.btc_claim_txid:
+        require_claim_margin("btc", swap.btc_timeout)
 
     recovered = require_recovered_branch(
         swap,
@@ -7147,14 +10795,10 @@ def command_claim_btc(args):
             json.dumps([desc]),
         )
 
-        signed = btc_cli(
-            "walletprocesspsbt",
+        signed = sign_wallet_psbt(
+            btc_cli,
             psbt,
-            True,
-            "ALL",
-            True,
-            False,
-            wallet=BTC_WALLET,
+            BTC_WALLET,
         )
 
         with_secret = add_sha256_preimage(
@@ -7180,6 +10824,7 @@ def command_claim_btc(args):
         cli=btc_cli,
         input_sats=input_sats,
         build_finalized=build_claim_with_fee,
+        fee_rate=args.fee_rate,
     )
 
     claim_hex = fee_plan["hex"]
@@ -7201,21 +10846,60 @@ def command_claim_btc(args):
     print("fee source:  ", fee_plan["source"])
     print()
 
-    txid = btc_cli(
-        "sendrawtransaction",
+    #
+    # Derive and persist the exact transaction identity BEFORE
+    # broadcast. Broadcasting exposes S in the Bitcoin mempool,
+    # but durable protocol state remains BTC_FUNDED until the
+    # exact transaction is confirmed on the active chain.
+    #
+    decoded_claim = btc_cli(
+        "decoderawtransaction",
         claim_hex,
     )
 
-    # Broadcasting exposes S in the Bitcoin mempool, but that
-    # is not yet confirmed settlement truth. Persist only the
-    # exact transaction identity; keep durable state BTC_FUNDED.
+    txid = decoded_claim.get("txid")
+
+    if not txid:
+        raise RuntimeError(
+            "Signed Bitcoin claim has no decodable txid"
+        )
+
+    actual = classify_htlc_spend(
+        decoded_claim,
+        swap.btc_funding_txid,
+        swap.btc_funding_vout,
+        swap.secret_hash,
+    )
+
+    if actual != "claim":
+        raise RuntimeError(
+            "SECURITY FAILURE: signed Bitcoin claim "
+            f"classified as {actual}"
+        )
+
     swap.btc_claim_txid = txid
     swap.btc_claim_blockhash = None
+    swap.btc_claim_hex = claim_hex
 
     save_swap(
         swap,
         role="alice",
     )
+
+    protocol_failpoint(
+        "after_btc_claim_candidate_save_before_broadcast"
+    )
+
+    broadcast_txid = btc_cli(
+        "sendrawtransaction",
+        claim_hex,
+    )
+
+    if broadcast_txid != txid:
+        raise RuntimeError(
+            "SECURITY FAILURE: Bitcoin claim broadcast "
+            "returned a different txid"
+        )
 
     _test_crash_after_broadcast("btc-claim-after-broadcast")
 
@@ -7265,6 +10949,10 @@ def command_claim_btc(args):
         State.BTC_CLAIMED
     )
 
+    protocol_failpoint(
+        "after_btc_claim_confirmation_before_state_save"
+    )
+
     save_swap(
         swap,
         role="alice",
@@ -7278,6 +10966,8 @@ def command_claim_btc(args):
 
 @serialized_funding("btc")
 def command_refund_btc(args):
+    guard_mainnet_spend(args.swap_id)
+
     swap = load_swap(args.swap_id,role="bob")
 
     require_local_protocol_role(
@@ -7438,14 +11128,10 @@ def command_refund_btc(args):
                 json.dumps([desc]),
             )
 
-            signed = btc_cli(
-                "walletprocesspsbt",
+            signed = sign_refund_psbt(
+                swap,
+                "btc",
                 psbt,
-                True,
-                "ALL",
-                True,
-                False,
-                wallet=BTC_WALLET,
             )
 
             finalized = btc_cli(
@@ -7465,6 +11151,7 @@ def command_refund_btc(args):
             cli=btc_cli,
             input_sats=input_sats,
             build_finalized=build_refund_with_fee,
+            fee_rate=args.fee_rate,
         )
 
         refund_hex = fee_plan["hex"]
@@ -7496,41 +11183,114 @@ def command_refund_btc(args):
     if current_height < swap.btc_timeout:
         print()
         print("Refund is not mature yet.")
-        print("Testing early broadcast...")
+        print("Checking mempool policy without broadcasting...")
 
-        try:
-            btc_cli(
-                "sendrawtransaction",
-                refund_hex,
-            )
-
-        except RuntimeError as e:
-            if "non-final" in str(e):
-                print()
-                print("PASS: early Bitcoin refund rejected as non-final")
-                return
-
-            raise
-
-        raise RuntimeError(
-            "Bitcoin refund was unexpectedly accepted early"
+        result = btc_cli(
+            "testmempoolaccept",
+            json.dumps([refund_hex]),
         )
 
-    txid = btc_cli(
-        "sendrawtransaction",
+        if not isinstance(result, list) or len(result) != 1:
+            raise RuntimeError(
+                "Unexpected Bitcoin mempool test response"
+            )
+
+        check = result[0]
+
+        if not isinstance(check, dict):
+            raise RuntimeError(
+                "Malformed Bitcoin mempool test result"
+            )
+
+        decoded = btc_cli(
+            "decoderawtransaction",
+            refund_hex,
+        )
+
+        expected_txid = decoded.get("txid")
+
+        if (
+            not isinstance(expected_txid, str)
+            or len(expected_txid) != 64
+            or check.get("txid") != expected_txid
+        ):
+            raise RuntimeError(
+                "SECURITY FAILURE: mempool test transaction "
+                "identity mismatch"
+            )
+
+        if check.get("allowed") is not False:
+            raise RuntimeError(
+                "SECURITY FAILURE: immature Bitcoin refund "
+                "was not rejected by mempool policy"
+            )
+
+        reason = str(check.get("reject-reason", ""))
+
+        if "non-final" not in reason.lower():
+            raise RuntimeError(
+                "Bitcoin refund rejected for an unexpected "
+                f"reason: {reason}"
+            )
+
+        print()
+        print("PASS: early Bitcoin refund rejected as non-final")
+        print("PASS: no transaction was broadcast")
+        return
+
+    #
+    # Derive and persist the exact transaction identity BEFORE
+    # broadcast. Durable protocol state remains BTC_FUNDED until
+    # the exact refund is confirmed on the active Bitcoin chain.
+    #
+    decoded_refund = btc_cli(
+        "decoderawtransaction",
         refund_hex,
     )
 
-    # Persist exact broadcast identity before any crash point.
-    # Durable protocol state remains BTC_FUNDED until the
-    # exact refund is confirmed on the active Bitcoin chain.
+    txid = decoded_refund.get("txid")
+
+    if not txid:
+        raise RuntimeError(
+            "Signed Bitcoin refund has no decodable txid"
+        )
+
+    actual = classify_htlc_spend(
+        decoded_refund,
+        swap.btc_funding_txid,
+        swap.btc_funding_vout,
+        swap.secret_hash,
+    )
+
+    if actual != "refund":
+        raise RuntimeError(
+            "SECURITY FAILURE: signed Bitcoin refund "
+            f"classified as {actual}"
+        )
+
     swap.btc_refund_txid = txid
     swap.btc_refund_blockhash = None
+    swap.btc_refund_hex = refund_hex
 
     save_swap(
         swap,
         role="bob",
     )
+
+    protocol_failpoint(
+        "after_btc_refund_candidate_save_before_broadcast"
+    )
+
+    broadcast_txid = btc_cli(
+        "sendrawtransaction",
+        refund_hex,
+    )
+
+    if broadcast_txid != txid:
+        raise RuntimeError(
+            "SECURITY FAILURE: Bitcoin refund broadcast "
+            "returned a different txid"
+        )
 
     _test_crash_after_broadcast("btc-refund-after-broadcast")
 
@@ -7572,6 +11332,10 @@ def command_refund_btc(args):
 
     swap.transition(
          State.BTC_REFUNDED
+    )
+
+    protocol_failpoint(
+        "after_btc_refund_confirmation_before_state_save"
     )
 
     save_swap(
@@ -7625,6 +11389,81 @@ def verify_final_blake_claim_active(swap):
     return True
 
 
+def recorded_settlement_confirmed(cli, txid, blockhash):
+    """
+    Read-only: is this exact transaction confirmed on the active chain?
+
+    Returns True only for an active-chain transaction with at least one
+    confirmation. A missing, unknown, or reorg-disconnected transaction
+    returns False. The recorded block hash is passed to
+    getrawtransaction so this works on nodes without a transaction
+    index.
+
+    Reorganization recovery needs this narrow question because
+    find_confirmed_htlc_spend() fails closed on a disconnected recorded
+    settlement. That is the right behaviour for an action path, but it
+    would make the recovery path unreachable, since a disconnected
+    transaction is precisely the input recovery exists to handle.
+    """
+    if not txid:
+        return False
+
+    try:
+        if blockhash:
+            tx = cli(
+                "getrawtransaction",
+                txid,
+                True,
+                blockhash,
+            )
+        else:
+            tx = cli(
+                "getrawtransaction",
+                txid,
+                True,
+            )
+    except Exception:
+        return False
+
+    if not isinstance(tx, dict):
+        return False
+
+    if tx.get("in_active_chain") is False:
+        return False
+
+    return int(tx.get("confirmations", 0) or 0) >= 1
+
+
+def active_htlc_spend_or_none(swap, chain, txid, blockhash):
+    """
+    The confirmed active-chain spend of this swap's HTLC, if any.
+
+    `find_confirmed_htlc_spend` fails closed on a reorg-disconnected
+    recorded settlement. That is right for an action path, but it would
+    make the recovery paths unreachable, because a disconnected
+    transaction is precisely the input they exist to handle. So the
+    narrow "is this exact recorded transaction still confirmed?" question
+    is asked first, and only then is the HTLC spend looked up.
+
+    Returns None when the recorded transaction is not confirmed. A
+    *conflicting* confirmed spend is not None; the caller must treat that
+    as the security failure it is rather than as "nothing to recover".
+    """
+    cli = chain_dispatch(chain)["cli"]
+
+    if not recorded_settlement_confirmed(
+        cli,
+        txid,
+        blockhash,
+    ):
+        return None
+
+    return find_confirmed_htlc_spend(
+        swap,
+        chain,
+    )
+
+
 def recover_final_blake_claim_reorg(swap):
     """
     Recover from a reorg which removed Bob's final BLAKE claim.
@@ -7638,11 +11477,15 @@ def recover_final_blake_claim_reorg(swap):
 
     #
     # First ask the active BLAKE chain what currently spends
-    # the original HTLC.
+    # the original HTLC. A recorded final claim that a reorg has
+    # disconnected is the normal input here; see
+    # active_htlc_spend_or_none() for why the narrow question comes first.
     #
-    current_blake_spend = find_confirmed_htlc_spend(
+    current_blake_spend = active_htlc_spend_or_none(
         swap,
         "blake",
+        swap.blake_claim_txid,
+        swap.blake_claim_blockhash,
     )
 
     if current_blake_spend is not None:
@@ -7672,12 +11515,13 @@ def recover_final_blake_claim_reorg(swap):
     # to the mempool. If Bob's exact recorded final claim is
     # still pending there, do NOT roll durable state backward.
     #
-    try:
-        blake_cli(
-            "getmempoolentry",
-            swap.blake_claim_txid,
-        )
-
+    # Presence of a mempool entry is the test, not the wording of any
+    # error message.
+    #
+    if transaction_in_mempool(
+        blake_cli,
+        swap.blake_claim_txid,
+    ) is not None:
         pending_tx = blake_cli(
             "getrawtransaction",
             swap.blake_claim_txid,
@@ -7699,18 +11543,6 @@ def recover_final_blake_claim_reorg(swap):
             )
 
         return "pending"
-
-    except RuntimeError as e:
-        #
-        # "Transaction not in mempool" means genuine rollback
-        # remains possible. Any other validation failure above
-        # must fail closed.
-        #
-        if (
-            "Transaction not in mempool"
-            not in str(e)
-        ):
-            raise
 
     #
     # The recorded claim is neither confirmed nor pending.
@@ -7775,10 +11607,18 @@ def recover_final_blake_claim_reorg(swap):
     # Do not use transition(); reorg recovery is deliberately
     # separate from the normal forward-only protocol graph.
     #
+    # Preserve the exact old claim identity as a recovery hint before
+    # clearing canonical settlement state. A wallet may rebroadcast this
+    # same transaction after restart.
+    swap.blake_reorg_claim_txid = swap.blake_claim_txid
+
     swap.blake_claim_txid = None
     swap.blake_claim_blockhash = None
 
-    swap.state = State.BTC_CLAIMED.value
+    apply_reorg_transition(
+        swap,
+        State.BTC_CLAIMED,
+    )
 
     return True
 
@@ -7803,11 +11643,15 @@ def recover_final_blake_refund_reorg(swap):
         )
 
     #
-    # First inspect confirmed active-chain truth.
+    # First inspect confirmed active-chain truth for the recorded refund;
+    # see active_htlc_spend_or_none() for why the narrow question comes
+    # first.
     #
-    active = find_confirmed_htlc_spend(
+    active = active_htlc_spend_or_none(
         swap,
         "blake",
+        swap.blake_refund_txid,
+        swap.blake_refund_blockhash,
     )
 
     if active is not None:
@@ -7828,12 +11672,13 @@ def recover_final_blake_refund_reorg(swap):
     # return to the mempool. If our exact refund is still there,
     # settlement is pending rather than rolled back.
     #
-    try:
-        blake_cli(
-            "getmempoolentry",
-            swap.blake_refund_txid,
-        )
-
+    # Presence of a mempool entry is the test, not the wording of any
+    # error message.
+    #
+    if transaction_in_mempool(
+        blake_cli,
+        swap.blake_refund_txid,
+    ) is not None:
         pending_tx = blake_cli(
             "getrawtransaction",
             swap.blake_refund_txid,
@@ -7854,10 +11699,6 @@ def recover_final_blake_refund_reorg(swap):
             )
 
         return "pending"
-
-    except RuntimeError as e:
-        if "Transaction not in mempool" not in str(e):
-            raise
 
     #
     # The exact refund is neither confirmed nor pending.
@@ -7886,13 +11727,23 @@ def recover_final_blake_refund_reorg(swap):
         swap
     )
 
+    # Preserve the exact old refund identity as a recovery hint before
+    # clearing canonical settlement state. A wallet may rebroadcast this
+    # same transaction after restart.
+    swap.blake_reorg_refund_txid = swap.blake_refund_txid
+
     swap.blake_refund_txid = None
     swap.blake_refund_blockhash = None
 
     #
-    # This is deliberate reorg recovery, not a normal transition.
+    # This is deliberate reorg recovery, not a normal transition, so it
+    # goes through the explicit reverse-edge table rather than
+    # Swap.transition().
     #
-    swap.state = State.BTC_REFUNDED.value
+    apply_reorg_transition(
+        swap,
+        State.BTC_REFUNDED,
+    )
 
     return True
 
@@ -8013,9 +11864,19 @@ async def nostr_fetch_event_by_id_from_relay(
     return found
 
 
-def nostr_event_cache_path(event_id):
-    from pathlib import Path
+def nostr_event_cache_dir():
+    """
+    The verified-event cache directory.
 
+    Pure: the directory is created once at import (see
+    NOSTR_EVENT_CACHE_DIR). This helper is called from read-only
+    reconciliation paths, and a path computation must not have
+    filesystem side effects.
+    """
+    return NOSTR_EVENT_CACHE_DIR
+
+
+def nostr_event_cache_path(event_id):
     if (
         not isinstance(event_id, str)
         or len(event_id) != 64
@@ -8031,18 +11892,7 @@ def nostr_event_cache_path(event_id):
             "Nostr event ID is not hex"
         ) from e
 
-    cache_dir = (
-        BASE_SWAP_DIR
-        / "nostr-event-cache"
-    )
-
-    cache_dir.mkdir(
-        parents=True,
-        exist_ok=True,
-        mode=0o700,
-    )
-
-    return cache_dir / f"{event_id}.json"
+    return nostr_event_cache_dir() / f"{event_id}.json"
 
 
 def nostr_cache_event(event):
@@ -8067,21 +11917,29 @@ def nostr_cache_event(event):
         )
 
     path = nostr_event_cache_path(event_id)
-    temp_path = path.with_suffix(".json.tmp")
 
-    with open(temp_path, "w") as f:
-        json.dump(
-            event,
-            f,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        f.write("\n")
-        f.flush()
-        os.fsync(f.fileno())
+    #
+    # The directory is created at import, but recreate it defensively
+    # in case it was removed while the process was running.
+    #
+    nostr_event_cache_dir().mkdir(
+        parents=True,
+        exist_ok=True,
+        mode=0o700,
+    )
 
-    os.chmod(temp_path, 0o600)
-    os.replace(temp_path, path)
+    #
+    # A cache, not protocol state: the event is re-verified on every read
+    # and can be fetched again, so the rename does not need to be durable.
+    # It does need to be atomic and private, which is what mode=0o600 on
+    # the temp file guarantees before publication.
+    #
+    atomic_write_json(
+        path,
+        event,
+        compact=True,
+        mode=0o600,
+    )
 
     return path
 
@@ -8185,82 +12043,6 @@ def nostr_market_cancellation_applies(
 
     return True
 
-
-
-def nostr_market_match_applies(
-    event,
-    offer_id,
-    maker_pubkey,
-):
-    import json
-
-    verify_nostr_event(event)
-
-    if event.get("kind") != 1:
-        return False
-
-    if not any(
-        len(tag) >= 2
-        and tag[0] == "t"
-        and tag[1] == "blake-swap-market-match"
-        for tag in event.get("tags", [])
-    ):
-        return False
-
-    if not any(
-        len(tag) >= 2
-        and tag[0] == "e"
-        and tag[1] == offer_id
-        for tag in event.get("tags", [])
-    ):
-        return False
-
-    if event.get("pubkey") != maker_pubkey:
-        return False
-
-    try:
-        message = json.loads(
-            event.get("content", "")
-        )
-    except Exception:
-        return False
-
-    if message.get("type") != "market-match":
-        return False
-
-    if message.get("offer_id") != offer_id:
-        return False
-
-    if message.get("maker") != maker_pubkey:
-        return False
-
-    take_id = message.get("take_id")
-
-    if (
-        not isinstance(take_id, str)
-        or len(take_id) != 64
-    ):
-        return False
-
-    try:
-        int(take_id, 16)
-    except ValueError:
-        return False
-
-    taker = message.get("taker")
-
-    if (
-        not isinstance(taker, str)
-        or len(taker) != 64
-    ):
-        return False
-
-    try:
-        int(taker, 16)
-    except ValueError:
-        return False
-
-    return True
 
 
 def nostr_derive_market_offer_state(
@@ -8925,6 +12707,19 @@ def nostr_parse_market_offer_event(event):
             "after creation"
         )
 
+    #
+    # Optional so that an offer from before the tag existed still parses;
+    # when present it must agree with the content, or the relay's retention
+    # would outlive the terms the maker signed.
+    #
+    for tag in event.get("tags", []):
+        if len(tag) >= 2 and tag[0] == "expiration":
+            if tag[1] != str(expires_at):
+                raise RuntimeError(
+                    "Market offer expiration tag does not "
+                    "match expires_at"
+                )
+
     forbidden = {
         "secret_hex",
         "secret_hash",
@@ -9385,8 +13180,8 @@ def build_market_offer_v2_event(
 
         "direction": direction,
 
-        "blake_amount": str(
-            blake_amount
+        "blake_amount": format_blake_amount(
+            blake_base_units(blake_amount)
         ),
         "btc_sats": int(
             btc_sats
@@ -9424,6 +13219,16 @@ def build_market_offer_v2_event(
                 "direction",
                 direction,
             ],
+            #
+            # NIP-40. The offer is stored, not ephemeral, and a relay that
+            # honours expiration may forget it at the maker's own deadline.
+            # The content's expires_at stays the authority; the parser refuses
+            # an event whose tag and content disagree.
+            #
+            [
+                "expiration",
+                str(expires_at),
+            ],
         ],
         "content": content,
     }
@@ -9443,79 +13248,6 @@ def build_market_offer_v2_event(
     return event, message
 
 
-def build_market_offer_event(
-    blake_amount,
-    btc_sats,
-    minutes,
-):
-    import time
-    import secrets
-    from coincurve import PrivateKey
-
-    private_key = PrivateKey(
-        bytes.fromhex(
-            nostr_private_key_hex()
-        )
-    )
-
-    compressed = private_key.public_key.format(
-        compressed=True
-    )
-
-    pubkey_hex = compressed[1:].hex()
-
-    offer_nonce = secrets.token_hex(8)
-    created_at = int(time.time())
-
-    expires_at = (
-        created_at
-        + (minutes * 60)
-    )
-
-    message = {
-        "type": "market-offer",
-        "version": 1,
-        "base": "BLAKE",
-        "quote": "BTC",
-        "side": "sell",
-        "blake_amount": str(blake_amount),
-        "btc_sats": btc_sats,
-        "created_at": created_at,
-        "expires_at": expires_at,
-        "nonce": offer_nonce,
-    }
-
-    content = json.dumps(
-        message,
-        separators=(",", ":"),
-        sort_keys=True,
-    )
-
-    event = {
-        "pubkey": pubkey_hex,
-        "created_at": created_at,
-        "kind": 1,
-        "tags": [
-            ["t", "blake-swap-market"],
-            ["base", "BLAKE"],
-            ["quote", "BTC"],
-            ["side", "sell"],
-        ],
-        "content": content,
-    }
-
-    event_id = nostr_event_id(event)
-
-    event["id"] = event_id.hex()
-
-    event["sig"] = private_key.sign_schnorr(
-        event_id
-    ).hex()
-
-    return event, message
-
-
-
 def settlement_fee_target_blocks():
     target = int(
         os.environ.get(
@@ -9532,21 +13264,52 @@ def settlement_fee_target_blocks():
     return target
 
 
-def btc_funding_fee_target_blocks():
+def funding_fee_target_blocks(chain):
+    """
+    Wallet-funding confirmation target, separate from settlement policy.
+    """
+    if chain == "btc":
+        name = "BLAKE_SWAP_BTC_FUNDING_FEE_TARGET_BLOCKS"
+    elif chain == "blake":
+        name = "BLAKE_SWAP_BLAKE_FUNDING_FEE_TARGET_BLOCKS"
+    else:
+        raise ValueError(
+            f"unknown funding-fee chain: {chain}"
+        )
+
     target = int(
         os.environ.get(
-            "BLAKE_SWAP_BTC_FUNDING_FEE_TARGET_BLOCKS",
+            name,
             "1",
         )
     )
 
     if target < 1:
         raise ValueError(
-            "BLAKE_SWAP_BTC_FUNDING_FEE_TARGET_BLOCKS "
-            "must be >= 1"
+            f"{name} must be >= 1"
         )
 
     return target
+
+
+def btc_funding_min_fee_rate():
+    """
+    Minimum feerate accepted by the Bitcoin wallet for transaction
+    creation, in sat/vB.
+
+    Bitcoin Core's default -mintxfee is 0.00001 BTC/kvB = 1 sat/vB.
+    This is a wallet-construction floor, separate from relay and mempool
+    policy, so it applies to wallet-built BTC funding transactions only.
+    """
+    raw = os.environ.get(
+        "BLAKE_SWAP_BTC_FUNDING_MIN_FEE_RATE",
+        "1.0",
+    )
+
+    return parse_settlement_fee_rate(
+        raw,
+        "BLAKE_SWAP_BTC_FUNDING_MIN_FEE_RATE",
+    )
 
 
 def settlement_fee_multiplier():
@@ -9568,29 +13331,62 @@ def settlement_fee_multiplier():
 def settlement_fee_cap_percent():
     value = Decimal(
         os.environ.get(
-            "BLAKE_SWAP_MAX_SETTLEMENT_FEE_PERCENT",
+            PERCENT_CAP_ENV,
             "10",
         )
     )
 
     if value <= 0 or value >= 100:
         raise ValueError(
-            "BLAKE_SWAP_MAX_SETTLEMENT_FEE_PERCENT "
-            "must be > 0 and < 100"
+            f"{PERCENT_CAP_ENV} must be > 0 and < 100"
         )
 
     return value
 
 
-def settlement_fee_override_sats(chain):
+def settlement_fee_absolute_cap_sats():
+    """
+    An optional cap on the absolute settlement fee, in sat-units.
+
+    `enforce_fee_cap` has always accepted one; nothing could reach it. It
+    is the control that a percentage cannot express: on a large HTLC a
+    percentage cap can permit a fee far larger than the operator wants to
+    pay, and the mitigation is a flat ceiling rather than a smaller share.
+    Unset means no absolute cap, so the percentage governs alone.
+    """
+    raw = os.environ.get(ABSOLUTE_CAP_ENV, "").strip()
+
+    if not raw:
+        return None
+
+    try:
+        value = int(raw)
+    except ValueError as e:
+        raise ValueError(f"{ABSOLUTE_CAP_ENV} must be an integer") from e
+
+    if value < 1:
+        raise ValueError(f"{ABSOLUTE_CAP_ENV} must be >= 1")
+
+    return value
+
+
+def settlement_fee_sats_env_name(chain):
+    """
+    The environment variable carrying the per-chain exact-fee override.
+    """
     if chain == "btc":
-        name = "BLAKE_SWAP_BTC_SPEND_FEE_SATS"
-    elif chain == "blake":
-        name = "BLAKE_SWAP_BLAKE_SPEND_FEE_SATS"
-    else:
-        raise ValueError(
-            f"unknown settlement-fee chain: {chain}"
-        )
+        return "BLAKE_SWAP_BTC_SPEND_FEE_SATS"
+
+    if chain == "blake":
+        return "BLAKE_SWAP_BLAKE_SPEND_FEE_SATS"
+
+    raise ValueError(
+        f"unknown settlement-fee chain: {chain}"
+    )
+
+
+def settlement_fee_override_sats(chain):
+    name = settlement_fee_sats_env_name(chain)
 
     raw = os.environ.get(name)
 
@@ -9607,32 +13403,284 @@ def settlement_fee_override_sats(chain):
     return value
 
 
-def estimate_dynamic_settlement_fee(
-    cli,
-    *,
-    vsize,
-    input_sats=None,
-):
+def parse_settlement_fee_rate(raw, label):
     """
-    Derive a settlement fee from the node's current estimator
-    and policy floors.
+    Parse a settlement feerate given in sat/vB.
 
-    This helper does not broadcast or mutate chain state.
+    `label` names the surface it arrived on -- `--fee-rate` or an
+    environment variable -- so a refusal tells the operator which knob to
+    fix rather than showing a bare number.
+
+    Fractional rates are allowed on purpose: a rate is a price per vbyte,
+    and rounding it up to a whole number is the engine inventing a policy
+    the client did not ask for.
+    """
+    try:
+        value = Decimal(str(raw).strip())
+    except (InvalidOperation, ValueError):
+        raise ValueError(
+            f"{label} must be a number in sat/vB"
+        ) from None
+
+    if not value.is_finite() or value <= 0:
+        raise ValueError(
+            f"{label} must be a positive number in sat/vB"
+        )
+
+    return value
+
+
+def settlement_fee_rate_argument(value):
+    """
+    argparse `type` for `--fee-rate`.
+
+    Validating here makes an unusable rate a usage error: the CLI exits 2
+    before it has read any state or built any transaction. The engine
+    validates the same value again, because a rate can also arrive through
+    the function API and `build_dynamic_settlement_spend` is the only
+    place that must not be wrong.
+    """
+    try:
+        return parse_settlement_fee_rate(value, "--fee-rate")
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
+def add_settlement_fee_rate_argument(parser):
+    """
+    Give a command the client's explicit settlement feerate, in sat/vB.
+
+    The parameter outranks the environment, which is the whole point of
+    offering it: the environment is a host default, and the client driving
+    this swap is the party that knows what it wants to pay. Both fee caps
+    still apply -- this says what to pay, not what may be paid.
+    """
+    parser.add_argument(
+        "--fee-rate",
+        type=settlement_fee_rate_argument,
+        default=None,
+        help=(
+            "Settlement fee rate in sat/vB; overrides "
+            "BLAKE_SWAP_{BTC,BLAKE}_SPEND_FEE_RATE and "
+            "BLAKE_SWAP_{BTC,BLAKE}_SPEND_FEE_SATS. Both fee caps "
+            "still apply."
+        ),
+    )
+
+
+def settlement_fee_rate_env_name(chain):
+    """
+    The environment variable carrying the per-chain settlement feerate,
+    whether or not it is set.
+
+    Named in refusals so the operator is told which knob to turn rather
+    than left to search for it.
+    """
+    if chain == "btc":
+        return "BLAKE_SWAP_BTC_SPEND_FEE_RATE"
+
+    if chain == "blake":
+        return "BLAKE_SWAP_BLAKE_SPEND_FEE_RATE"
+
+    raise ValueError(
+        f"unknown settlement-fee chain: {chain}"
+    )
+
+
+def settlement_fee_rate_override(chain):
+    """
+    An explicit settlement feerate, in sat/vB, if the operator set one.
+
+    This is the knob a client with its own view of the fee market wants:
+    a client reads current rates (its own source, or the node's), adds a
+    margin for how quickly it wants the swap settled, and tells the engine
+    the exact rate to use. The engine does not try to read the market on
+    its client's behalf beyond the node estimator, and it does not know
+    how urgent this particular swap is.
+
+    Precedence, most explicit first:
+
+      1. `BLAKE_SWAP_{BTC,BLAKE}_SPEND_FEE_SATS` -- an exact fee
+      2. `BLAKE_SWAP_{BTC,BLAKE}_SPEND_FEE_RATE` -- an exact rate (sat/vB)
+      3. the node estimator and policy floors (the default)
+
+    Both caps still apply to every path: an override says what to pay, not
+    what may be paid.
+    """
+    name = settlement_fee_rate_env_name(chain)
+
+    raw = os.environ.get(name)
+
+    if raw in (None, ""):
+        return None
+
+    return parse_settlement_fee_rate(raw, name)
+
+
+def node_fee_rate_floor(cli):
+    """
+    Highest currently enforced node feerate floor, in sat/vB.
+    """
+    mempool = cli("getmempoolinfo")
+
+    floor = Decimal("0")
+    floor_field = None
+
+    if isinstance(mempool, dict):
+        for field in ("minrelaytxfee", "mempoolminfee"):
+            value = mempool.get(field)
+
+            if value is None:
+                continue
+
+            try:
+                candidate = coin_per_kvb_to_sat_vb(value)
+            except (ValueError, TypeError, ArithmeticError):
+                continue
+
+            if candidate > floor:
+                floor = candidate
+                floor_field = field
+
+    return floor, floor_field
+
+
+def funding_fee_rate(cli, chain):
+    """
+    Explicit feerate for a wallet-built funding transaction.
+
+    Funding deliberately does not use the settlement-only
+    BLAKE_SWAP_{BTC,BLAKE}_SPEND_FEE_* overrides or --fee-rate.
+    It derives a rate from the node estimator and current policy floors,
+    then applies any wallet-construction floor required by that chain.
     """
     estimate = cli(
         "estimatesmartfee",
-        settlement_fee_target_blocks(),
+        funding_fee_target_blocks(chain),
     )
 
-    mempool = cli(
-        "getmempoolinfo"
-    )
+    mempool = cli("getmempoolinfo")
 
     rate = choose_fee_rate_sat_vb(
         estimate,
         mempool,
         multiplier=settlement_fee_multiplier(),
     )
+
+    source = "dynamic"
+
+    if chain == "btc":
+        wallet_floor = btc_funding_min_fee_rate()
+
+        if rate < wallet_floor:
+            rate = wallet_floor
+            source = "wallet-minimum"
+
+    elif chain != "blake":
+        raise ValueError(
+            f"unknown funding-fee chain: {chain}"
+        )
+
+    return rate, source
+
+
+def settlement_fee_rate(cli, chain, fee_rate=None):
+    """
+    The feerate to build a settlement transaction at, and where it came
+    from.
+
+    Returns `(rate, source)`. `fee_rate` is the `--fee-rate` parameter, if
+    the caller passed one, and it outranks the environment: the
+    environment is the host's default, while the client driving this
+    particular swap is the party that knows what it wants to pay.
+
+    With an explicit rate the node is still asked for its acceptance
+    floors, because a rate below them cannot be relayed or admitted at
+    all: failing here names the knob and the binding floor, where letting
+    the node refuse later would surface as an unrelated-looking broadcast
+    failure.
+
+    Both floors are checked, not just `minrelaytxfee`: `mempoolminfee`
+    rises above relay policy when the mempool is congested, and a
+    transaction below it is rejected just as surely, if only for as long
+    as the congestion lasts. An override that the node will not accept
+    right now is a settlement that stalls, so it is refused with the
+    node's own numbers.
+    """
+    if fee_rate is not None:
+        override = parse_settlement_fee_rate(
+            fee_rate,
+            "--fee-rate",
+        )
+        source = "--fee-rate"
+    else:
+        override = settlement_fee_rate_override(chain)
+        source = settlement_fee_rate_env_name(chain)
+
+    if override is None:
+        estimate = cli(
+            "estimatesmartfee",
+            settlement_fee_target_blocks(),
+        )
+
+        mempool = cli(
+            "getmempoolinfo"
+        )
+
+        return (
+            choose_fee_rate_sat_vb(
+                estimate,
+                mempool,
+                multiplier=settlement_fee_multiplier(),
+            ),
+            "dynamic",
+        )
+
+    floor, floor_field = node_fee_rate_floor(cli)
+
+    if floor > 0 and override < floor:
+        if fee_rate is not None:
+            advice = (
+                "Raise it, or omit --fee-rate to fall back to "
+                f"{settlement_fee_rate_env_name(chain)} and the node's "
+                "estimator."
+            )
+        else:
+            advice = (
+                f"Raise the rate, or unset {source} to use the node's "
+                "estimator."
+            )
+
+        raise ValueError(
+            f"{source} is {override} sat/vB, below the node's {floor} "
+            f"sat/vB {floor_field}; a transaction paying it would not "
+            f"be accepted. {advice}"
+        )
+
+    return override, (
+        "rate-option"
+        if fee_rate is not None
+        else "rate-override"
+    )
+
+
+def estimate_dynamic_settlement_fee(
+    cli,
+    *,
+    vsize,
+    input_sats=None,
+    chain="btc",
+):
+    """
+    Derive a settlement fee from the node's current estimator
+    and policy floors.
+
+    `chain` selects which per-chain feerate override is honoured, so a
+    caller on the BLAKE leg is not steered by the BTC knob.
+
+    This helper does not broadcast or mutate chain state.
+    """
+    rate, _source = settlement_fee_rate(cli, chain)
 
     fee_sats = fee_for_vsize(
         vsize,
@@ -9644,6 +13692,8 @@ def estimate_dynamic_settlement_fee(
             fee_sats,
             input_sats,
             max_percent=settlement_fee_cap_percent(),
+            absolute_cap_sats=settlement_fee_absolute_cap_sats(),
+            vsize=vsize,
         )
 
     return fee_sats, rate
@@ -9679,6 +13729,7 @@ def btc_trade_minimum_sats():
     fee_sats, _rate = estimate_dynamic_settlement_fee(
         btc_cli,
         vsize=vsize,
+        chain="btc",
     )
 
     return fee_sats + 1
@@ -9698,8 +13749,122 @@ def validate_btc_trade_amount(btc_sats, context="trade"):
     return True
 
 
+def publish_market_event_with_journal(
+    args, terms, build_event
+):
+    """Publish or recover one exact signed marketplace event."""
+    import asyncio
+    from publication_journal import (
+        prepare_publication,
+        mark_publication,
+    )
+
+    request_id = getattr(args, "request_id", None)
+    journal_dir = getattr(args, "journal_dir", None)
+
+    if bool(request_id) != bool(journal_dir):
+        raise ValueError(
+            "Request ID and journal directory must be supplied together"
+        )
+
+    if _MAINNET_PUBLICATION_COMMAND and not request_id:
+        raise ChainConfigurationError(
+            "Mainnet publication requires a durable request journal"
+        )
+
+    if not request_id:
+        event = build_event()
+        return asyncio.run(nostr_publish_event(event)), event
+
+    record = prepare_publication(
+        journal_dir,
+        request_id,
+        terms,
+        build_event=build_event,
+        verify_event=verify_nostr_event,
+        write_json=atomic_write_json,
+    )
+
+    event = record["event"]
+
+    verify_nostr_event(event)
+
+    if event["pubkey"] != current_nostr_pubkey():
+        raise RuntimeError(
+            "Journal event belongs to another participant"
+        )
+
+    message = json.loads(event["content"])
+
+    if terms["operation"] == "publish":
+        if (
+            message.get("type") != "market-offer"
+            or message.get("direction") != terms["direction"]
+            or blake_base_units(message["blake_amount"])
+                != blake_base_units(terms["blake_amount"])
+            or message.get("btc_sats") != terms["btc_sats"]
+            or message.get("expires_at") - message.get("created_at")
+                != terms["minutes"] * 60
+        ):
+            raise RuntimeError("Journal offer terms mismatch")
+
+    elif terms["operation"] == "cancel":
+        if (
+            message.get("type") != "market-cancel"
+            or message.get("offer_id") != terms["offer_id"]
+        ):
+            raise RuntimeError("Journal cancellation mismatch")
+
+    else:
+        raise RuntimeError("Unknown publication operation")
+
+    if record["status"] == "acknowledged":
+        print("Reusing acknowledged publication")
+        return event["id"], event
+
+    if terms["operation"] == "publish":
+        import time
+
+        if message["expires_at"] <= int(time.time()):
+            raise RuntimeError(
+                "Cached offer has expired; it will not be republished"
+            )
+
+    # Persist uncertainty before contacting a relay.
+    mark_publication(
+        journal_dir,
+        request_id,
+        event["id"],
+        "uncertain",
+        write_json=atomic_write_json,
+    )
+
+    event_id = asyncio.run(nostr_publish_event(event))
+
+    if event_id != event["id"]:
+        raise RuntimeError("Published event ID mismatch")
+
+    mark_publication(
+        journal_dir,
+        request_id,
+        event["id"],
+        "acknowledged",
+        write_json=atomic_write_json,
+    )
+
+    return event_id, event
+
+
 def command_publish_market_offer(args):
     import asyncio
+
+    if (
+        BLAKE_NETWORK == "main"
+        and args.direction == MARKET_DIRECTION_BTC_FOR_BLAKE
+    ):
+        raise ChainConfigurationError(
+            "Reverse mainnet publication is not enabled yet"
+        )
 
     if args.blake <= 0:
         raise ValueError(
@@ -9711,26 +13876,40 @@ def command_publish_market_offer(args):
             "BTC sat amount must be positive"
         )
 
-    validate_btc_trade_amount(
-        args.sats,
-        context="market offer",
-    )
-
     if args.minutes <= 0:
         raise ValueError(
             "Offer lifetime must be positive"
         )
 
-    event, message = build_market_offer_v2_event(
-        args.blake,
-        args.sats,
-        args.minutes,
-        args.direction,
+    terms = {
+        "operation": "publish",
+        "direction": args.direction,
+        "blake_amount": format_blake_amount(
+            blake_base_units(args.blake)
+        ),
+        "btc_sats": args.sats,
+        "minutes": args.minutes,
+    }
+
+    def build_event():
+        validate_btc_trade_amount(
+            args.sats,
+            context="market offer",
+        )
+
+        event, _message = build_market_offer_v2_event(
+            args.blake,
+            args.sats,
+            args.minutes,
+            args.direction,
+        )
+        return event
+
+    event_id, event = publish_market_event_with_journal(
+        args, terms, build_event
     )
 
-    event_id = asyncio.run(
-        nostr_publish_event(event)
-    )
+    message = json.loads(event["content"])
 
     print()
     print("MARKET OFFER PUBLISHED")
@@ -9883,10 +14062,13 @@ def command_cancel_market_offer(args):
             "this offer"
         )
 
-    cancel_id = asyncio.run(
-        nostr_publish_event(
-            cancel_event
-        )
+    terms = {
+        "operation": "cancel",
+        "offer_id": args.offer_id,
+    }
+
+    cancel_id, cancel_event = publish_market_event_with_journal(
+        args, terms, lambda: cancel_event
     )
 
     print()
@@ -9948,8 +14130,10 @@ def build_market_take_event(
             "base": "BLAKE",
             "quote": "BTC",
 
-            "blake_amount": str(
-                offer_message["blake_amount"]
+            "blake_amount": format_blake_amount(
+                blake_base_units(
+                    offer_message["blake_amount"]
+                )
             ),
             "btc_sats": int(
                 offer_message["btc_sats"]
@@ -10005,8 +14189,10 @@ def build_market_take_event(
             "taker_role":
                 roles["taker_role"],
 
-            "blake_amount": str(
-                offer_message["blake_amount"]
+            "blake_amount": format_blake_amount(
+                blake_base_units(
+                    offer_message["blake_amount"]
+                )
             ),
             "btc_sats": int(
                 offer_message["btc_sats"]
@@ -10370,6 +14556,13 @@ def nostr_validate_market_take_event(
         "blake_amount": float(
             message["blake_amount"]
         ),
+        #
+        # Exact base units alongside the display value; see
+        # command_dashboard's JSON view for why both are emitted.
+        #
+        "blake_amount_base_units": blake_base_units(
+            message["blake_amount"]
+        ),
         "btc_sats": int(
             message["btc_sats"]
         ),
@@ -10652,15 +14845,23 @@ def command_market_takes(args):
         announce=not args.json,
     )
 
-    original, offer_message, takes = (
-        asyncio.run(
+    import contextlib
+    import sys
+
+    diagnostic_output = (
+        contextlib.redirect_stdout(sys.stderr)
+        if args.json
+        else contextlib.nullcontext()
+    )
+
+    with diagnostic_output:
+        original, offer_message, takes = asyncio.run(
             nostr_fetch_market_takes(
                 offer_id,
                 limit=args.limit,
                 allow_matched=True,
             )
         )
-    )
 
     # This command is Alice's inbox.
     # Refuse to inspect somebody else's offer
@@ -10857,8 +15058,8 @@ def build_market_match_event(
             "base": "BLAKE",
             "quote": "BTC",
 
-            "blake_amount": str(
-                swap.blake_amount
+            "blake_amount": format_blake_amount(
+                swap_blake_base_units(swap)
             ),
             "btc_sats": int(
                 swap.btc_sats
@@ -10921,8 +15122,8 @@ def build_market_match_event(
             "taker_role":
                 roles["taker_role"],
 
-            "blake_amount": str(
-                swap.blake_amount
+            "blake_amount": format_blake_amount(
+                swap_blake_base_units(swap)
             ),
             "btc_sats": int(
                 swap.btc_sats
@@ -11113,7 +15314,9 @@ def command_publish_market_match(args):
     # negotiation, but it must not create a newly signed
     # post-expiry match that counterparties will reject.
     if (
-        int(offer_message["expires_at"])
+        selection.get("market_match_event") is None
+        and selection.get("market_match_id") is None
+        and int(offer_message["expires_at"])
         <= int(time.time())
     ):
         raise RuntimeError(
@@ -11161,8 +15364,8 @@ def command_publish_market_match(args):
         )
 
     if (
-        float(offer_message["blake_amount"])
-        != float(swap.blake_amount)
+        blake_base_units(offer_message["blake_amount"])
+        != swap.blake_amount_base_units
     ):
         raise RuntimeError(
             "SECURITY FAILURE: BLAKE terms "
@@ -11177,31 +15380,88 @@ def command_publish_market_match(args):
             "SECURITY FAILURE: BTC terms changed"
         )
 
-    event, message = (
-        build_market_match_event(
+    # Recover the exact previously prepared match.
+    event = selection.get("market_match_event")
+
+    if event is None and selection.get("market_match_id"):
+        event = asyncio.run(
+            nostr_fetch_event_by_id(
+                selection["market_match_id"]
+            )
+        )
+
+    if event is None:
+        event, message = build_market_match_event(
             offer_event,
             take_event,
             swap,
         )
-    )
 
     verify_nostr_event(event)
+
+    # Revalidate all authenticated market evidence on recovery.
+    evidence = validate_market_match_evidence(
+        event,
+        offer_event,
+        take_event,
+        expected_taker_pubkey=bob_pub,
+    )
+
+    if (
+        evidence["offer_id"] != offer_id
+        or evidence["take_id"] != args.take_id
+        or evidence["swap_id"] != swap.swap_id
+        or evidence["maker"] != alice_pub
+        or evidence["taker"] != bob_pub
+        or event["pubkey"] != alice_pub
+    ):
+        raise RuntimeError(
+            "SECURITY FAILURE: prepared match binding mismatch"
+        )
+
+    previous_id = selection.get("market_match_id")
+
+    if previous_id is not None:
+        if previous_id != event["id"]:
+            raise RuntimeError(
+                "SECURITY FAILURE: acknowledged match changed"
+            )
+
+        print("MARKET MATCH ALREADY PUBLISHED")
+        print("match id:", previous_id)
+        return previous_id
+
+    # Persist the signed match before contacting any relay.
+    selection["market_match_event"] = event
+
+    atomic_write_json(
+        selection_path,
+        selection,
+        fsync_directory=True,
+    )
 
     match_id = asyncio.run(
         nostr_publish_event(event)
     )
 
+    if match_id != event["id"]:
+        raise RuntimeError(
+            "Relay acknowledgement did not match prepared event"
+        )
+
     selection[
         "market_match_id"
     ] = match_id
 
-    with open(selection_path, "w") as f:
-        json.dump(
-            selection,
-            f,
-            indent=2,
-            sort_keys=True,
-        )
+    #
+    # Durable: this is what binds the published match to the swap, and a
+    # crash that lost it would leave the match unresolvable locally.
+    #
+    atomic_write_json(
+        selection_path,
+        selection,
+        fsync_directory=True,
+    )
 
     print()
     print("MARKET MATCH PUBLISHED")
@@ -11212,10 +15472,10 @@ def command_publish_market_match(args):
     print("swap id: ", swap.swap_id)
     print()
     print(
-        "PASS: match signed by Alice"
+        "PASS: match is signed by the offer's maker"
     )
     print(
-        "PASS: exact Bob take referenced"
+        "PASS: the exact signed take is referenced"
     )
     print(
         "PASS: no secret was published"
@@ -11942,8 +16202,16 @@ def command_market_matches(args):
     )
 
     print()
-    print("MARKET MATCHES FOR BOB")
-    print("======================")
+    print(
+        "MARKET MATCHES FOR TAKER",
+        bob_pubkey[:12],
+    )
+    print("=" * 40)
+    print()
+    print(
+        "Market role: taker. The maker/taker roles are market roles; "
+        "the protocol role each one binds depends on the direction."
+    )
     print()
 
     if not matches:
@@ -11980,6 +16248,24 @@ def command_market_matches(args):
             "taker:   ",
             item["taker"],
         )
+
+        labels = market_role_labels(
+            item.get("direction")
+        )
+
+        print(
+            "direction:",
+            item.get("direction", "unknown"),
+        )
+        print(
+            "maker is protocol:",
+            labels["maker"],
+        )
+        print(
+            "taker is protocol:",
+            labels["taker"],
+        )
+
         print(
             "selling: ",
             item["blake_amount"],
@@ -12000,10 +16286,10 @@ def command_market_matches(args):
         "PASS: every match signature verifies"
     )
     print(
-        "PASS: Alice maker identity verified"
+        "PASS: maker identity verified"
     )
     print(
-        "PASS: Bob take identity verified"
+        "PASS: taker identity verified"
     )
     print(
         "PASS: market terms preserved"
@@ -12015,6 +16301,8 @@ def command_accept_reverse_market_match(args):
     Import a validated v2 btc-for-blake market match
     as the TAKING participant.
 
+    Refused on mainnet before any relay or wallet call.
+
     For this direction:
 
         market maker -> protocol Bob
@@ -12023,6 +16311,8 @@ def command_accept_reverse_market_match(args):
     This command is the point where protocol Alice
     creates secret S.
     """
+    refuse_mainnet_reverse()
+
     import asyncio
 
     if len(args.match_id) != 64:
@@ -12167,7 +16457,7 @@ def command_accept_reverse_market_match(args):
         )
     )
 
-    timeout_plan = build_timeout_plan(
+    timeout_plan = build_proposal_timeout_plan(
         btc_height=btc_height,
         blake_height=blake_height,
         policy=timeout_policy,
@@ -12226,13 +16516,15 @@ def command_accept_reverse_market_match(args):
         role="alice",
     )
 
+    archive_superseded_placeholders(
+        swap.swap_id,
+        "alice",
+    )
+
     #
     # Durable reverse-market binding.
     #
-    binding_dir = (
-        BASE_SWAP_DIR
-        / "market-match-bindings"
-    )
+    binding_dir = market_match_binding_dir()
 
     binding_dir.mkdir(
         parents=True,
@@ -12269,24 +16561,14 @@ def command_accept_reverse_market_match(args):
         ),
     }
 
-    tmp = binding_path.with_name(
-        binding_path.name + ".tmp"
-    )
-
-    with open(tmp, "w") as f:
-        json.dump(
-            binding,
-            f,
-            indent=2,
-            sort_keys=True,
-        )
-        f.write("\n")
-        f.flush()
-        os.fsync(f.fileno())
-
-    os.replace(
-        tmp,
+    #
+    # The binding reserves the swap ID for this exact match, so it must
+    # survive a crash that loses the process but not the disk.
+    #
+    atomic_write_json(
         binding_path,
+        binding,
+        fsync_directory=True,
     )
 
     print()
@@ -12296,8 +16578,13 @@ def command_accept_reverse_market_match(args):
     print("swap id: ", swap.swap_id)
     print()
     print("direction: btc-for-blake")
-    print("maker role: bob")
-    print("taker role: alice")
+
+    labels = market_role_labels(
+        MARKET_DIRECTION_BTC_FOR_BLAKE
+    )
+
+    print("maker is protocol:", labels["maker"])
+    print("taker is protocol:", labels["taker"])
     print()
     print(
         "Alice Nostr:",
@@ -12355,11 +16642,15 @@ def command_accept_reverse_swap_offer(args):
     Import the ordinary atomic-swap offer after a
     btc-for-blake market match.
 
+    Refused on mainnet before any relay or wallet call.
+
     In this direction:
 
         market maker -> protocol Bob
         market taker -> protocol Alice
     """
+    refuse_mainnet_reverse()
+
     import asyncio
     import json
     from types import SimpleNamespace
@@ -12751,6 +17042,32 @@ def command_accept_only_match(args):
         ]
 
         if not filtered:
+            #
+            # The match may simply not be pending any more because this
+            # participant already imported it. A crash retry runs the same
+            # command again, and "no pending match" would be a false and
+            # alarming report about a swap that exists and is fine.
+            #
+            bound = locally_bound_market_match(requested)
+
+            if bound is not None:
+                bound_swap_id, bound_match_id = bound
+
+                print()
+                print("MARKET MATCH ALREADY IMPORTED")
+                print("=============================")
+                print("match id:", bound_match_id)
+                print("swap id: ", bound_swap_id)
+                print()
+                print(
+                    "PASS: duplicate command did not create a new swap"
+                )
+                print(
+                    "PASS: durable market binding is intact"
+                )
+                print("PASS: no funds moved")
+                return
+
             raise RuntimeError(
                 f"No pending valid match begins with {requested!r}"
             )
@@ -12878,6 +17195,66 @@ def command_accept_only_match(args):
 
 
 
+def market_match_binding_dir():
+    return BASE_SWAP_DIR / "market-match-bindings"
+
+
+def market_match_ids_in_binding(binding):
+    """
+    The match IDs a durable market binding records.
+
+    The two directions store different keys: the reverse binding (written
+    by the maker's side) carries `match_id`, and the forward binding
+    carries `first_match_id` as informational evidence. Both names answer
+    the same question -- which match produced this swap -- so both are
+    read here rather than duplicating the lookup per direction.
+    """
+    return [
+        value
+        for value in (
+            binding.get("match_id"),
+            binding.get("first_match_id"),
+        )
+        if isinstance(value, str)
+    ]
+
+
+def locally_bound_market_match(prefix):
+    """
+    Find a match that has already been imported, by its ID prefix.
+
+    After an import the match is no longer *pending*, so relay discovery
+    cannot be asked about it again. A repeat of a command that was
+    interrupted after the import therefore has to be answered from the
+    durable binding the import wrote, which is what this reads.
+
+    Returns `(swap_id, match_id)`, or None when no local binding matches.
+    """
+    directory = market_match_binding_dir()
+
+    if not directory.exists():
+        return None
+
+    for path in sorted(directory.glob("*.json")):
+        if not is_swap_id(path.stem):
+            continue
+
+        try:
+            with open(path) as f:
+                binding = json.load(f)
+        except Exception:
+            continue
+
+        if not isinstance(binding, dict):
+            continue
+
+        for match_id in market_match_ids_in_binding(binding):
+            if match_id.startswith(prefix):
+                return path.stem, match_id
+
+    return None
+
+
 def command_accept_market_match(args):
     args.match_id = resolve_cached_nostr_prefix(
         args.match_id,
@@ -12924,10 +17301,7 @@ def command_accept_market_match(args):
     #   taker
     #   economic terms
     #
-    binding_dir = (
-        BASE_SWAP_DIR
-        / "market-match-bindings"
-    )
+    binding_dir = market_match_binding_dir()
 
     binding_dir.mkdir(
         parents=True,
@@ -13031,29 +17405,10 @@ def command_accept_market_match(args):
             )
 
     def write_binding():
-        #
-        # Write through a temporary file so an
-        # interrupted write does not leave a
-        # partially-written JSON binding.
-        #
-        temp_path = binding_path.with_name(
-            binding_path.name + ".tmp"
-        )
-
-        with open(temp_path, "w") as f:
-            json.dump(
-                proposed_binding,
-                f,
-                indent=2,
-                sort_keys=True,
-            )
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
-
-        os.replace(
-            temp_path,
+        atomic_write_json(
             binding_path,
+            proposed_binding,
+            fsync_directory=True,
         )
 
     existing_path = swap_path(
@@ -13241,6 +17596,8 @@ def accept_reverse_market_take(
     Bob may select the take and reserve the public swap_id,
     but MUST NOT create Alice's secret S.
     """
+    refuse_mainnet_reverse()
+
     import asyncio
     import json
     from types import SimpleNamespace
@@ -13406,24 +17763,15 @@ def accept_reverse_market_take(
         selection_path,
         offer_selection_path,
     ):
-        tmp = path.with_name(
-            path.name + ".tmp"
-        )
-
-        with open(tmp, "w") as f:
-            json.dump(
-                selection,
-                f,
-                indent=2,
-                sort_keys=True,
-            )
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
-
-        os.replace(
-            tmp,
+        #
+        # Both copies of the selection are written before either is
+        # announced, and both must survive a crash: losing one would make
+        # the two agree on different terms.
+        #
+        atomic_write_json(
             path,
+            selection,
+            fsync_directory=True,
         )
 
     #
@@ -13432,9 +17780,14 @@ def accept_reverse_market_take(
     #
     public_swap = SimpleNamespace(
         swap_id=swap_id,
-        blake_amount=selection[
-            "blake_amount"
-        ],
+        #
+        # Canonical base units, derived from the durable selection. The
+        # market match carries public terms only; it still carries an
+        # exact amount.
+        #
+        blake_amount_base_units=blake_base_units(
+            selection["blake_amount"]
+        ),
         btc_sats=selection[
             "btc_sats"
         ],
@@ -13466,24 +17819,15 @@ def accept_reverse_market_take(
         selection_path,
         offer_selection_path,
     ):
-        tmp = path.with_name(
-            path.name + ".tmp"
-        )
-
-        with open(tmp, "w") as f:
-            json.dump(
-                selection,
-                f,
-                indent=2,
-                sort_keys=True,
-            )
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
-
-        os.replace(
-            tmp,
+        #
+        # Both copies of the selection are written before either is
+        # announced, and both must survive a crash: losing one would make
+        # the two agree on different terms.
+        #
+        atomic_write_json(
             path,
+            selection,
+            fsync_directory=True,
         )
 
     print()
@@ -13495,8 +17839,11 @@ def accept_reverse_market_take(
     print("swap id: ", swap_id)
     print()
     print("direction:", direction)
-    print("maker role: bob")
-    print("taker role: alice")
+
+    labels = market_role_labels(direction)
+
+    print("maker is protocol:", labels["maker"])
+    print("taker is protocol:", labels["taker"])
     print()
     print(
         "PASS: maker selected exact signed take"
@@ -13522,11 +17869,16 @@ def command_accept_only_take(args):
     import asyncio
     from types import SimpleNamespace
 
+    #
+    # accept-take is a state-changing coordination action, not a
+    # discovery command: it has no JSON output mode, so prefix
+    # resolution always announces. (market-takes is the machine-readable
+    # discovery command and suppresses the announcement for --json.)
+    #
     offer_id = resolve_cached_nostr_prefix(
         args.offer_id,
         expected_type="market-offer",
         label="market offer",
-        announce=not args.json,
     )
 
     original, offer_message, valid_takes = asyncio.run(
@@ -13676,6 +18028,13 @@ def command_accept_market_take(args):
     # All signature, schema, identity, term, and
     # later durable-state checks still run.
     #
+    # `allow_matched` is passed for the same reason as `allow_expired`:
+    # accepting this take is what matches the offer, so a retry after a
+    # crash sees a MATCHED offer and would otherwise be refused by the
+    # state gate above before the idempotent path below could report
+    # "MARKET TAKE ALREADY ACCEPTED". Without it, a retry failed with
+    # "Unknown market offer state: MATCHED" instead of being a no-op.
+    #
     original, offer_message, valid_takes = (
         asyncio.run(
             nostr_fetch_market_takes(
@@ -13683,6 +18042,7 @@ def command_accept_market_take(args):
                 limit=200,
                 extra_events=[take_event],
                 allow_expired=already_selected,
+                allow_matched=already_selected,
             )
         )
     )
@@ -13714,6 +18074,8 @@ def command_accept_market_take(args):
         selected.get("direction")
         == MARKET_DIRECTION_BTC_FOR_BLAKE
     ):
+        refuse_mainnet_reverse()
+
         return accept_reverse_market_take(
             args,
             original,
@@ -13925,22 +18287,18 @@ def command_accept_market_take(args):
         # if an earlier run stopped between writes.
         #
         if existing_take_selection is None:
-            with open(selection_path, "w") as f:
-                json.dump(
-                    canonical_selection,
-                    f,
-                    indent=2,
-                    sort_keys=True,
-                )
+            atomic_write_json(
+                selection_path,
+                canonical_selection,
+                fsync_directory=True,
+            )
 
         if existing_offer_selection is None:
-            with open(offer_selection_path, "w") as f:
-                json.dump(
-                    canonical_selection,
-                    f,
-                    indent=2,
-                    sort_keys=True,
-                )
+            atomic_write_json(
+                offer_selection_path,
+                canonical_selection,
+                fsync_directory=True,
+            )
 
         print()
         print("MARKET TAKE ALREADY ACCEPTED")
@@ -13961,6 +18319,22 @@ def command_accept_market_take(args):
             "PASS: missing selection record, if "
             "any, was repaired"
         )
+        # A saved key does not prove relay publication succeeded.
+        # Resume the same negotiation until the match is acknowledged.
+        if not canonical_selection.get("market_match_id"):
+            if not canonical_selection.get("market_match_event"):
+                command_publish_offer(
+                    SimpleNamespace(
+                        swap_id=existing_swap_id
+                    )
+                )
+
+            command_publish_market_match(
+                SimpleNamespace(
+                    take_id=args.take_id
+                )
+            )
+
         return
 
     #
@@ -13979,7 +18353,7 @@ def command_accept_market_take(args):
         blake_cli("getblockcount")
     )
 
-    timeout_plan = build_timeout_plan(
+    timeout_plan = build_proposal_timeout_plan(
         btc_height=btc_height,
         blake_height=blake_height,
         policy=timeout_policy,
@@ -14043,6 +18417,15 @@ def command_accept_market_take(args):
     )
 
     #
+    # Accepting a take creates the swap for this participation, so any
+    # earlier unannounced placeholder is now superseded.
+    #
+    archive_superseded_placeholders(
+        swap.swap_id,
+        "alice",
+    )
+
+    #
     # Record take -> swap before publishing.
     # If publication later fails, we still will
     # not generate a second secret on retry.
@@ -14058,13 +18441,16 @@ def command_accept_market_take(args):
             bob_nostr_pub,
     }
 
-    with open(selection_path, "w") as f:
-        json.dump(
-            selection_record,
-            f,
-            indent=2,
-            sort_keys=True,
-        )
+    #
+    # Durable before anything is announced: these two files are what stop
+    # a second take creating a second swap from the same offer, so losing
+    # either one is losing that guarantee.
+    #
+    atomic_write_json(
+        selection_path,
+        selection_record,
+        fsync_directory=True,
+    )
 
     #
     # Also bind the original market offer to its
@@ -14072,13 +18458,11 @@ def command_accept_market_take(args):
     # authentic evidence, but cannot create another
     # swap from this offer.
     #
-    with open(offer_selection_path, "w") as f:
-        json.dump(
-            selection_record,
-            f,
-            indent=2,
-            sort_keys=True,
-        )
+    atomic_write_json(
+        offer_selection_path,
+        selection_record,
+        fsync_directory=True,
+    )
 
     print()
     print("MARKET TAKE ACCEPTED")
@@ -14454,6 +18838,111 @@ def command_rebroadcast_nostr_event(args):
 
 
 
+def funding_candidate_blocks(
+    cli, expected_address, start_height, tip
+):
+    """Select candidate blocks using a synchronized basic filter index.
+
+    Fall back to the existing bounded full-block scan when the index
+    is unavailable. Never interpret an incomplete indexed scan as
+    evidence of funding absence.
+    """
+    try:
+        indexes = cli("getindexinfo")
+    except Exception:
+        indexes = {}
+
+    index = indexes.get("basic block filter index", {})
+
+    if (
+        index.get("synced") is True
+        and int(index.get("best_block_height", -1)) >= tip
+    ):
+        if callable(expected_address):
+            expected_address = expected_address()
+
+        if not isinstance(expected_address, str) or not expected_address:
+            raise RuntimeError(
+                "Compact-filter search requires a valid HTLC address"
+            )
+
+        result = cli(
+            "scanblocks",
+            "start",
+            json.dumps([f"addr({expected_address})"]),
+            start_height,
+            tip,
+            "basic",
+        )
+
+        if (
+            result.get("completed") is not True
+            or result.get("from_height") != start_height
+            or result.get("to_height") != tip
+        ):
+            raise RuntimeError(
+                "Incomplete compact-filter funding scan"
+            )
+
+        candidates = result.get("relevant_blocks")
+
+        if (
+            not isinstance(candidates, list)
+            or any(
+                not isinstance(h, str)
+                or len(h) != 64
+                for h in candidates
+            )
+            or len(set(candidates)) != len(candidates)
+        ):
+            raise RuntimeError(
+                "Invalid compact-filter candidate block list"
+            )
+
+        print(
+            "FUNDING SCAN BACKEND: compact-filters",
+            f"candidates={len(candidates)}",
+        )
+
+        for blockhash in candidates:
+            block = cli("getblock", blockhash, 2)
+
+            height = block["height"]
+
+            if (
+                not isinstance(height, int)
+                or not start_height <= height <= tip
+                or block.get("hash") != blockhash
+                or cli("getblockhash", height) != blockhash
+            ):
+                raise RuntimeError(
+                    "Compact-filter candidate is not "
+                    "within the requested active-chain range"
+                )
+
+            if not isinstance(block.get("tx"), list):
+                raise RuntimeError(
+                    "Candidate block is missing transactions"
+                )
+
+            yield height, blockhash, block
+
+        return
+
+    print("FUNDING SCAN BACKEND: bounded-full-blocks")
+
+    for height in range(start_height, tip + 1):
+        blockhash = cli("getblockhash", height)
+        block = cli("getblock", blockhash, 2)
+
+        if not isinstance(block.get("tx"), list):
+            raise RuntimeError(
+                "Funding scan block is missing transactions"
+            )
+
+        yield height, blockhash, block
+
+
 def scan_chain_for_expected_funding(swap, chain):
     """
     Find the unique confirmed funding output for this swap directly
@@ -14474,10 +18963,6 @@ def scan_chain_for_expected_funding(swap, chain):
     mechanism rather than a genesis scan.
     """
 
-    from decimal import Decimal
-
-    unit = Decimal("0.00000001")
-
     if chain == "blake":
         cli = blake_cli
 
@@ -14489,9 +18974,10 @@ def scan_chain_for_expected_funding(swap, chain):
             desc
         )
 
-        expected_amount = Decimal(
-            str(swap.blake_amount)
-        ).quantize(unit)
+        expected_base_units = swap.blake_amount_base_units
+        expected_amount_text = format_blake_amount(
+            expected_base_units
+        )
 
     elif chain == "btc":
         cli = btc_cli
@@ -14504,10 +18990,12 @@ def scan_chain_for_expected_funding(swap, chain):
             desc
         )
 
-        expected_amount = (
-            Decimal(int(swap.btc_sats))
-            / Decimal(100_000_000)
-        ).quantize(unit)
+        expected_base_units = int(swap.btc_sats)
+        expected_amount_text = format(
+            (Decimal(expected_base_units) / Decimal(100_000_000))
+            .normalize(),
+            "f",
+        )
 
     else:
         raise ValueError(
@@ -14531,10 +19019,35 @@ def scan_chain_for_expected_funding(swap, chain):
         None,
     )
 
-    # Backward compatibility for old durable states. New swaps
-    # always have anchors; old checkpoints may legitimately not.
+    #
+    # A missing anchor must NOT silently become a scan from genesis.
+    # New swaps always record an anchor before funding is possible, and
+    # the spender scan (find_confirmed_htlc_spend) already refuses to
+    # scan unbounded in exactly this situation. Degrading to O(genesis)
+    # is an operational denial of service against the participant's own
+    # node and gives no warning.
+    #
+    # A genuinely ancient durable state can still be recovered by opting
+    # in explicitly, which logs loudly.
+    #
     if start_height is None:
-        start_height = 0
+        if funding_scan_override_enabled():
+            print(
+                "WARNING: no recorded "
+                f"{chain.upper()} funding scan anchor. "
+                "BLAKE_SWAP_ALLOW_UNANCHORED_FUNDING_SCAN is set, so "
+                "this will scan from genesis. This is slow and "
+                "unnecessary for any swap created by this version."
+            )
+            start_height = 0
+        else:
+            raise RuntimeError(
+                f"SECURITY FAILURE: no recorded "
+                f"{chain.upper()} funding scan anchor. Refusing to "
+                "scan from genesis. Set "
+                "BLAKE_SWAP_ALLOW_UNANCHORED_FUNDING_SCAN=1 to "
+                "force it for a legacy durable state."
+            )
 
     start_height = int(start_height)
 
@@ -14556,6 +19069,22 @@ def scan_chain_for_expected_funding(swap, chain):
         tip - start_height + 1
     )
 
+    #
+    # Bound the work. Anchors are recorded at swap creation, so a huge
+    # range means the anchor is wrong or stale, not that the swap is
+    # long-lived. Refuse rather than quietly spending hours of RPC.
+    #
+    max_scan_blocks = funding_scan_max_blocks()
+
+    if scan_blocks > max_scan_blocks:
+        raise RuntimeError(
+            f"SECURITY FAILURE: {chain.upper()} funding scan would "
+            f"cover {scan_blocks} blocks, above the "
+            f"{max_scan_blocks}-block limit "
+            "(BLAKE_SWAP_MAX_FUNDING_SCAN_BLOCKS). Refusing an "
+            "unbounded historical scan."
+        )
+
     print(
         "FUNDING SCAN:",
         chain.upper(),
@@ -14564,20 +19093,11 @@ def scan_chain_for_expected_funding(swap, chain):
         f"blocks={scan_blocks}",
     )
 
-    for height in range(
-        start_height,
-        tip + 1,
-    ):
-        blockhash = cli(
-            "getblockhash",
-            height,
-        )
+    scan_tip_hash = cli("getblockhash", tip)
 
-        block = cli(
-            "getblock",
-            blockhash,
-            2,
-        )
+    for height, blockhash, block in funding_candidate_blocks(
+        cli, expected_address, start_height, tip
+    ):
 
         for tx in block.get(
             "tx",
@@ -14627,14 +19147,19 @@ def scan_chain_for_expected_funding(swap, chain):
                     continue
 
                 try:
-                    value = Decimal(
-                        str(output["value"])
-                    ).quantize(unit)
+                    if chain == "blake":
+                        value = blake_base_units(
+                            output["value"]
+                        )
+                    else:
+                        value = btc_sats_from_coin(
+                            output["value"]
+                        )
 
                 except Exception:
                     continue
 
-                if value != expected_amount:
+                if value != expected_base_units:
                     continue
 
                 matches.append(
@@ -14648,9 +19173,17 @@ def scan_chain_for_expected_funding(swap, chain):
                         "address":
                             expected_address,
                         "amount":
-                            str(expected_amount),
+                            expected_amount_text,
                     }
                 )
+
+    if (
+        int(cli("getblockcount")) != tip
+        or cli("getblockhash", tip) != scan_tip_hash
+    ):
+        raise RuntimeError(
+            "Chain tip changed during funding discovery; retry"
+        )
 
     if not matches:
         return None
@@ -14664,6 +19197,176 @@ def scan_chain_for_expected_funding(swap, chain):
         )
 
     return matches[0]
+
+
+def _decoded_output(decoded, vout):
+    """Return one output of a decoded transaction by index, or None."""
+
+    if not isinstance(decoded, dict):
+        return None
+
+    for output in decoded.get("vout", []):
+        if int(output.get("n", -1)) == int(vout):
+            return output
+
+    return None
+
+
+def _require_funding_output_matches(swap, chain, output):
+    """
+    Prove a decoded transaction output is this swap's HTLC.
+
+    Amount and derived HTLC address are what make a *recorded* outpoint
+    trustworthy, so this is the check that replaces consulting the current
+    UTXO set. A mismatch is a security failure: the caller must not fall
+    back to searching for some different transaction.
+    """
+    if output is None:
+        raise RuntimeError(
+            f"Recorded {chain.upper()} funding transaction does not "
+            "contain the recorded vout"
+        )
+
+    actual_address = (
+        output
+        .get("scriptPubKey", {})
+        .get("address")
+    )
+
+    if chain == "blake":
+        expected_address = derive_blake_contract_address(
+            get_blake_contract_descriptor(swap)
+        )
+
+        actual = blake_base_units(output["value"])
+
+        if actual != swap.blake_amount_base_units:
+            raise RuntimeError(
+                "Recorded BLAKE funding has the wrong amount: expected "
+                f"{format_blake_amount(swap.blake_amount_base_units)} "
+                f"({swap.blake_amount_base_units} base units), found "
+                f"{output['value']}"
+            )
+
+    elif chain == "btc":
+        expected_address = derive_btc_contract_address(
+            get_btc_contract_descriptor(swap)
+        )
+
+        actual = btc_sats_from_coin(output["value"])
+
+        if actual != int(swap.btc_sats):
+            raise RuntimeError(
+                "Recorded Bitcoin funding has the wrong amount: "
+                f"expected {swap.btc_sats} sats, found {actual} sats"
+            )
+
+    else:
+        raise ValueError(f"Unknown funding chain: {chain}")
+
+    if actual_address != expected_address:
+        raise RuntimeError(
+            f"Recorded {chain.upper()} funding output does not match "
+            "the expected HTLC address"
+        )
+
+
+def funding_transaction_facts(
+    cli,
+    wallet,
+    txid,
+    vout,
+    recorded_blockhash=None,
+):
+    """
+    Establish a recorded funding outpoint from the transaction itself.
+
+    `gettxout` answers "is this unspent right now", so it stops being
+    evidence the moment the HTLC is spent -- which is exactly the case
+    that recovery of an older record has to handle. The transaction and
+    its block are permanent, so confirmation is derived from those:
+
+      1. the funding wallet, when this participant created the funding
+         transaction (`gettransaction` reports the block and count);
+      2. `getrawtransaction` from the recorded blockhash, which works on a
+         node without `txindex`;
+      3. `getrawtransaction` alone, for a mempool transaction or a node
+         that does have `txindex`.
+
+    Returns ``{"confirmations", "blockhash", "output", "tx"}`` or None
+    when the transaction cannot be fetched at all.
+    """
+
+    #
+    # The wallet path is best effort: the counterparty does not own the
+    # other side's funding transaction and cannot see it this way.
+    #
+    if wallet:
+        try:
+            wallet_tx = cli(
+                "gettransaction",
+                txid,
+                wallet=wallet,
+            )
+        except Exception:
+            wallet_tx = None
+
+        if isinstance(wallet_tx, dict) and wallet_tx.get("hex"):
+            decoded = cli(
+                "decoderawtransaction",
+                wallet_tx["hex"],
+            )
+
+            return {
+                "confirmations": int(
+                    wallet_tx.get("confirmations", 0) or 0
+                ),
+                "blockhash": (
+                    wallet_tx.get("blockhash")
+                    or recorded_blockhash
+                ),
+                "output": _decoded_output(decoded, vout),
+                "tx": decoded,
+            }
+
+    attempts = []
+
+    if recorded_blockhash:
+        attempts.append(recorded_blockhash)
+
+    attempts.append(None)
+
+    for blockhash in attempts:
+        try:
+            if blockhash:
+                decoded = cli(
+                    "getrawtransaction",
+                    txid,
+                    True,
+                    blockhash,
+                )
+            else:
+                decoded = cli(
+                    "getrawtransaction",
+                    txid,
+                    True,
+                )
+        except Exception:
+            continue
+
+        if not isinstance(decoded, dict):
+            continue
+
+        return {
+            "confirmations": int(
+                decoded.get("confirmations", 0) or 0
+            ),
+            "blockhash": decoded.get("blockhash") or blockhash,
+            "output": _decoded_output(decoded, vout),
+            "tx": decoded,
+        }
+
+    return None
 
 
 def recover_recorded_confirmed_funding(swap, chain):
@@ -14681,27 +19384,14 @@ def recover_recorded_confirmed_funding(swap, chain):
     not silently fall back to a different transaction.
     """
 
-    if chain == "blake":
-        cli = blake_cli
-        wallet = BLAKE_WALLET
-        tx_field = "blake_funding_txid"
-        vout_field = "blake_funding_vout"
-        block_field = "blake_funding_blockhash"
-        verifier = verify_blake_contract
-    elif chain == "btc":
-        cli = btc_cli
-        wallet = BTC_WALLET
-        tx_field = "btc_funding_txid"
-        vout_field = "btc_funding_vout"
-        block_field = "btc_funding_blockhash"
-        verifier = verify_btc_contract
-    else:
-        raise ValueError(
-            f"Unknown funding chain: {chain}"
-        )
+    fields = chain_dispatch(chain)
 
-    txid = getattr(swap, tx_field)
-    vout = getattr(swap, vout_field)
+    cli = fields["cli"]
+    wallet = fields["wallet"]
+    block_field = fields["block_field"]
+
+    txid = getattr(swap, fields["tx_field"])
+    vout = getattr(swap, fields["vout_field"])
 
     if txid is None and vout is None:
         return None
@@ -14712,63 +19402,53 @@ def recover_recorded_confirmed_funding(swap, chain):
             f"{chain.upper()} funding outpoint"
         )
 
-    utxo = cli(
-        "gettxout",
+    #
+    # Confirm the recorded outpoint from the transaction and its block,
+    # NOT from the current UTXO set. `gettxout` answers "is this unspent
+    # right now", so it stops being evidence the moment the HTLC is spent
+    # -- and recovering an older record after the HTLC has been spent is
+    # exactly the case this fast path exists for.
+    #
+    facts = funding_transaction_facts(
+        cli,
+        wallet,
         txid,
         vout,
+        getattr(swap, block_field),
     )
 
-    if not utxo:
-        # It may already be spent, or this participant may need full
-        # historical recovery.  Preserve the existing scan fallback.
+    if facts is None:
+        # The transaction cannot be fetched at all here: fall back to the
+        # bounded historical scan.
         return None
 
-    confirmations = int(
-        utxo.get("confirmations", 0) or 0
-    )
+    confirmations = int(facts["confirmations"])
 
     if confirmations < 1:
+        # Not confirmed yet, so this is not the confirmed fast path. The
+        # caller keeps waiting rather than treating it as missing.
         return None
 
     #
-    # This proves amount, derived HTLC address and confirmation.
-    # Any mismatch in an already-recorded live outpoint is a security
-    # failure; do not silently search for some different transaction.
+    # This proves amount, derived HTLC address and confirmation. Any
+    # mismatch in an already-recorded outpoint is a security failure; do
+    # not silently search for some different transaction.
     #
-    verifier(
+    _require_funding_output_matches(
         swap,
-        verbose=False,
+        chain,
+        facts["output"],
     )
 
-    blockhash = getattr(
-        swap,
-        block_field,
+    blockhash = (
+        facts["blockhash"]
+        or getattr(swap, block_field)
     )
 
-    #
-    # Normal funding recovery is especially cheap for the party that
-    # created the transaction: gettransaction gives us its confirmed
-    # blockhash directly.
-    #
     if not blockhash:
-        try:
-            wallet_tx = cli(
-                "gettransaction",
-                txid,
-                wallet=wallet,
-            )
-        except Exception:
-            wallet_tx = None
-
-        if isinstance(wallet_tx, dict):
-            blockhash = wallet_tx.get(
-                "blockhash"
-            )
-
-    if not blockhash:
-        # Counterparty state may know the exact outpoint without owning
-        # the funding transaction.  Let the existing historical scanner
-        # recover the blockhash in that less-common case.
+        # Confirmed, but no block can be identified: the historical scan
+        # is the only way to anchor the block height. Rare, and the
+        # outpoint itself has already been proven above.
         return None
 
     return {
@@ -14777,7 +19457,149 @@ def recover_recorded_confirmed_funding(swap, chain):
         "blockhash": blockhash,
         "confirmations": confirmations,
         "recorded_fast_path": True,
+        "spent_evidence": True,
     }
+
+def observe_funding_from_watch_wallet(swap, chain):
+    """
+    Find this swap's confirmed funding output from the watch-only wallet.
+
+    This is the observation path a public chain needs, and it is the
+    reason the descriptor is imported before funding. The wallet already
+    holds the HTLC's script, so one `listunspent` for that address answers
+    where the output is and how deep it is -- no block scan, no
+    transaction index, and it works equally on a pruned node. The
+    verbosity-2 scan remains the fallback for the cases this cannot see:
+    a swap funded before the descriptor was imported, or an output already
+    spent before the participant ever looked.
+
+    Returns None when the wallet has not seen a confirmed output for this
+    swap, which is the normal answer before funding and the only reason to
+    fall back to a scan. A present-but-wrong output is a security failure
+    and is not resolved by scanning for a different one.
+    """
+    fields = chain_dispatch(chain)
+
+    cli = fields["cli"]
+
+    try:
+        descriptor, expected_address = htlc_contract(swap, chain)
+    except Exception:
+        return None
+
+    status = import_watch_only_htlc(swap, chain)
+
+    if not status["imported"]:
+        #
+        # No watch-only wallet, so this path is unavailable rather than
+        # empty: say so once and let the caller fall back.
+        #
+        print(
+            "FUNDING OBSERVATION:",
+            chain.upper(),
+            "watch-only wallet unavailable:",
+            status["reason"],
+        )
+        return None
+
+    wallet = status["wallet"]
+
+    unspent = cli(
+        "listunspent",
+        1,
+        9_999_999,
+        [expected_address],
+        True,
+        wallet=wallet,
+    )
+
+    if not isinstance(unspent, list) or not unspent:
+        return None
+
+    expected_base_units = (
+        swap.blake_amount_base_units
+        if chain == "blake"
+        else int(swap.btc_sats)
+    )
+
+    for output in unspent:
+        if not isinstance(output, dict):
+            continue
+
+        if output.get("address") != expected_address:
+            continue
+
+        try:
+            if chain == "blake":
+                value = blake_base_units(output["amount"])
+            else:
+                value = btc_sats_from_coin(output["amount"])
+        except Exception:
+            continue
+
+        if value != expected_base_units:
+            continue
+
+        confirmations = int(output.get("confirmations", 0) or 0)
+
+        if confirmations < 1:
+            continue
+
+        txid = output.get("txid")
+        vout = output.get("vout")
+
+        if not isinstance(txid, str) or vout is None:
+            continue
+
+        #
+        # The block hash has to come from the transaction: `listunspent`
+        # reports depth, not the block, and every later step anchors on
+        # the hash rather than on a height that a reorg can invalidate.
+        # The watch-only wallet holds the transaction, so its own
+        # `gettransaction` answers this without an index.
+        #
+        facts = funding_transaction_facts(
+            cli,
+            wallet,
+            txid,
+            int(vout),
+            None,
+        )
+
+        if facts is None:
+            continue
+
+        _require_funding_output_matches(
+            swap,
+            chain,
+            facts["output"],
+        )
+
+        blockhash = facts["blockhash"]
+
+        if not blockhash:
+            continue
+
+        print(
+            "FUNDING OBSERVATION:",
+            chain.upper(),
+            f"watch-only wallet {wallet!r}",
+            f"txid={txid}",
+            f"vout={int(vout)}",
+            f"confirmations={confirmations}",
+        )
+
+        return {
+            "txid": txid,
+            "vout": int(vout),
+            "blockhash": blockhash,
+            "confirmations": confirmations,
+            "watch_only_observation": True,
+            "spent_evidence": True,
+        }
+
+    return None
+
 
 def command_sync_funding(args):
     """
@@ -14820,6 +19642,10 @@ def command_sync_funding(args):
                     swap,
                     "blake",
                 )
+                or observe_funding_from_watch_wallet(
+                    swap,
+                    "blake",
+                )
                 or scan_chain_for_expected_funding(
                     swap,
                     "blake",
@@ -14833,6 +19659,22 @@ def command_sync_funding(args):
                 )
                 break
 
+            verify_confirmed_funding_anchor(
+                swap,
+                "blake",
+                recovered["txid"],
+                recovered["vout"],
+                recovered["blockhash"],
+            )
+
+            verify_confirmed_funding_anchor(
+                swap,
+                "blake",
+                recovered["txid"],
+                recovered["vout"],
+                recovered["blockhash"],
+            )
+
             swap.blake_funding_txid = recovered[
                 "txid"
             ]
@@ -14844,13 +19686,6 @@ def command_sync_funding(args):
             swap.blake_funding_blockhash = recovered[
                 "blockhash"
             ]
-
-            assert_funding_signature(
-                blake_cli,
-                swap.blake_funding_txid,
-                swap.blake_funding_blockhash,
-                True,
-            )
 
             swap.transition(
                 State.BLAKE_FUNDED
@@ -14884,6 +19719,20 @@ def command_sync_funding(args):
             )
 
             #
+            # A half-populated outpoint is corruption, not a normal
+            # condition. Fail closed here with a named diagnostic rather
+            # than relying on a later stage to notice.
+            #
+            if (
+                (swap.btc_funding_txid is None)
+                != (swap.btc_funding_vout is None)
+            ):
+                raise RuntimeError(
+                    "SECURITY FAILURE: incomplete recorded "
+                    "BTC funding outpoint"
+                )
+
+            #
             # If Bitcoin funding is already recorded, continue around the
             # loop and synchronize it too.  Otherwise stop here.  Missing
             # Bitcoin funding is the normal next protocol condition after
@@ -14914,6 +19763,10 @@ def command_sync_funding(args):
                     swap,
                     "btc",
                 )
+                or observe_funding_from_watch_wallet(
+                    swap,
+                    "btc",
+                )
                 or scan_chain_for_expected_funding(
                     swap,
                     "btc",
@@ -14927,6 +19780,22 @@ def command_sync_funding(args):
                 )
                 break
 
+            verify_confirmed_funding_anchor(
+                swap,
+                "btc",
+                recovered["txid"],
+                recovered["vout"],
+                recovered["blockhash"],
+            )
+
+            verify_confirmed_funding_anchor(
+                swap,
+                "btc",
+                recovered["txid"],
+                recovered["vout"],
+                recovered["blockhash"],
+            )
+
             swap.btc_funding_txid = recovered[
                 "txid"
             ]
@@ -14938,13 +19807,6 @@ def command_sync_funding(args):
             swap.btc_funding_blockhash = recovered[
                 "blockhash"
             ]
-
-            assert_funding_signature(
-                btc_cli,
-                swap.btc_funding_txid,
-                swap.btc_funding_blockhash,
-                False,
-            )
 
             swap.transition(
                 State.BTC_FUNDED
@@ -15422,26 +20284,210 @@ def _reconcile_quiet(fn, *args, **kwargs):
         return fn(*args, **kwargs)
 
 
+def observe_pending_funding(swap, chain, expected_tip):
+    """Discover unconfirmed funding without changing durable state."""
+    if chain == "btc":
+        cli = btc_cli
+        configured_cli = BTC_CLI
+        expected_address = derive_btc_contract_address(
+            get_btc_contract_descriptor(swap)
+        )
+        expected_units = int(swap.btc_sats)
+
+    elif chain == "blake":
+        cli = blake_cli
+        configured_cli = BLAKE_CLI
+        expected_address = derive_blake_contract_address(
+            get_blake_contract_descriptor(swap)
+        )
+        expected_units = swap.blake_amount_base_units
+
+    else:
+        raise ValueError("Unknown funding chain")
+
+    def current_tip():
+        return cli("getblockhash", int(cli("getblockcount")))
+
+    if current_tip() != expected_tip:
+        raise RuntimeError(
+            "Chain changed before mempool observation"
+        )
+
+    adapter_name = str(configured_cli or "").rsplit("/", 1)[-1]
+
+    if adapter_name in {"btc-rpc-cli", "blake-rpc-cli"}:
+        result = cli(
+            "scan-mempool-address",
+            expected_address,
+        )
+
+        if (
+            result.get("completed") is not True
+            or result.get("tip") != expected_tip
+            or not isinstance(result.get("matches"), list)
+        ):
+            raise RuntimeError(
+                "Incomplete or inconsistent mempool funding scan"
+            )
+
+        matches = result["matches"]
+
+    else:
+        # Portable fallback for ordinary bitcoin-cli installations.
+        before = cli("getrawmempool", False, True)
+
+        if (
+            not isinstance(before, dict)
+            or not isinstance(before.get("txids"), list)
+            or type(before.get("mempool_sequence")) is not int
+        ):
+            raise RuntimeError(
+                "Consistent mempool observation unavailable"
+            )
+
+        txids = before["txids"]
+
+        if len(txids) > 256:
+            raise RuntimeError(
+                "Mempool too large for portable sequential scan"
+            )
+
+        if len(txids) != len(set(txids)):
+            raise RuntimeError("Duplicate mempool transaction IDs")
+
+        matches = []
+
+        for txid in txids:
+            tx = cli("getrawtransaction", txid, True)
+
+            if (
+                tx.get("txid") != txid
+                or not isinstance(tx.get("vout"), list)
+            ):
+                raise RuntimeError(
+                    "Invalid mempool transaction response"
+                )
+
+            for output in tx["vout"]:
+                script = output["scriptPubKey"]
+
+                addresses = [script.get("address")]
+
+                legacy = script.get("addresses", [])
+                if isinstance(legacy, list):
+                    addresses.extend(legacy)
+
+                if expected_address not in addresses:
+                    continue
+
+                units = (
+                    blake_base_units(output["value"])
+                    if chain == "blake"
+                    else btc_sats_from_coin(output["value"])
+                )
+
+                matches.append({
+                    "txid": txid,
+                    "vout": int(output["n"]),
+                    "base_units": units,
+                    "address": expected_address,
+                })
+
+        after = cli("getrawmempool", False, True)
+
+        if (
+            before["mempool_sequence"]
+            != after["mempool_sequence"]
+            or set(txids) != set(after["txids"])
+        ):
+            raise RuntimeError(
+                "Mempool changed during funding observation"
+            )
+
+    if current_tip() != expected_tip:
+        raise RuntimeError(
+            "Chain changed during mempool funding observation"
+        )
+
+    if not matches:
+        return {"status": "absent"}
+
+    if len(matches) != 1:
+        return {
+            "status": "unknown",
+            "reason": "Ambiguous pending HTLC funding outputs",
+        }
+
+    match = matches[0]
+
+    if (
+        match.get("address") != expected_address
+        or match.get("base_units") != expected_units
+    ):
+        return {
+            "status": "invalid",
+            "reason": "Pending HTLC funding amount or address mismatch",
+        }
+
+    txid = match["txid"]
+    vout = match["vout"]
+
+    utxo = cli("gettxout", txid, vout, True)
+
+    if not utxo:
+        raise RuntimeError(
+            "Discovered pending funding output is unavailable"
+        )
+
+    if utxo["scriptPubKey"].get("address") != expected_address:
+        raise RuntimeError(
+            "Discovered pending funding script mismatch"
+        )
+
+    units = (
+        blake_base_units(utxo["value"])
+        if chain == "blake"
+        else btc_sats_from_coin(utxo["value"])
+    )
+
+    if units != expected_units:
+        raise RuntimeError(
+            "Discovered pending funding amount mismatch"
+        )
+
+    if int(utxo.get("confirmations", 0)) != 0:
+        raise RuntimeError(
+            "Funding confirmation changed; repeat observation"
+        )
+
+    if current_tip() != expected_tip:
+        raise RuntimeError(
+            "Chain changed while verifying pending funding"
+        )
+
+    return {
+        "status": "pending",
+        "txid": txid,
+        "vout": vout,
+        "blockhash": None,
+        "confirmations": 0,
+        "discovered": True,
+    }
+
+
 def _reconcile_observe_htlc(swap, chain):
     """Observe funding/spend truth without mutating durable swap state."""
     import copy
 
     work = copy.copy(swap)
 
-    if chain == "blake":
-        cli = blake_cli
-        tx_field = "blake_funding_txid"
-        vout_field = "blake_funding_vout"
-        block_field = "blake_funding_blockhash"
-        verifier = verify_blake_contract
-    elif chain == "btc":
-        cli = btc_cli
-        tx_field = "btc_funding_txid"
-        vout_field = "btc_funding_vout"
-        block_field = "btc_funding_blockhash"
-        verifier = verify_btc_contract
-    else:
-        raise ValueError(f"Unknown chain: {chain}")
+    fields = chain_dispatch(chain)
+
+    cli = fields["cli"]
+    tx_field = fields["tx_field"]
+    vout_field = fields["vout_field"]
+    block_field = fields["block_field"]
+    verifier = fields["verifier"]
 
     txid = getattr(work, tx_field)
     vout = getattr(work, vout_field)
@@ -15459,6 +20505,10 @@ def _reconcile_observe_htlc(swap, chain):
         # Direct-chain recovery is deliberately allowed in this read-only
         # report.  It updates only this temporary in-memory copy.
         try:
+            observation_tip = cli(
+                "getblockhash",
+                int(cli("getblockcount")),
+            )
 
             match = _reconcile_quiet(
                 scan_chain_for_expected_funding,
@@ -15473,7 +20523,18 @@ def _reconcile_observe_htlc(swap, chain):
             }
 
         if match is None:
-            return {"status": "absent"}
+            try:
+                return _reconcile_quiet(
+                    observe_pending_funding,
+                    work,
+                    chain,
+                    observation_tip,
+                )
+            except Exception as e:
+                return {
+                    "status": "unknown",
+                    "reason": f"{type(e).__name__}: {e}",
+                }
 
         discovered = True
         txid = match["txid"]
@@ -15513,20 +20574,18 @@ def _reconcile_observe_htlc(swap, chain):
                         )
                     )
 
-                    actual_amount = Decimal(
-                        str(utxo["value"])
-                    )
-                    expected_amount = Decimal(
-                        str(work.blake_amount)
+                    actual_amount = blake_base_units(
+                        utxo["value"]
                     )
 
                     if (
-                        abs(actual_amount - expected_amount)
-                        > Decimal("0.00000001")
+                        actual_amount
+                        != work.blake_amount_base_units
                     ):
                         raise RuntimeError(
                             "Wrong BLAKE amount: expected "
-                            f"{work.blake_amount}, "
+                            f"{format_blake_amount(work.blake_amount_base_units)} "
+                            f"({work.blake_amount_base_units} base units), "
                             f"found {utxo['value']}"
                         )
 
@@ -15543,9 +20602,8 @@ def _reconcile_observe_htlc(swap, chain):
                         )
                     )
 
-                    actual_sats = int(
-                        Decimal(str(utxo["value"]))
-                        * Decimal(100_000_000)
+                    actual_sats = btc_sats_from_coin(
+                        utxo["value"]
                     )
 
                     if actual_sats != work.btc_sats:
@@ -15657,20 +20715,20 @@ def _reconcile_observe_htlc(swap, chain):
                             )
                         )
 
-                        actual_amount = Decimal(
-                            str(funding_output["value"])
-                        )
-                        expected_amount = Decimal(
-                            str(work.blake_amount)
+                        actual_amount = blake_base_units(
+                            funding_output["value"]
                         )
 
                         if (
-                            abs(actual_amount - expected_amount)
-                            > Decimal("0.00000001")
+                            actual_amount
+                            != work.blake_amount_base_units
                         ):
                             raise RuntimeError(
                                 "recorded pending BLAKE funding "
-                                "has the wrong amount"
+                                "has the wrong amount: expected "
+                                f"{format_blake_amount(work.blake_amount_base_units)} "
+                                f"({work.blake_amount_base_units} base "
+                                f"units), found {funding_output['value']}"
                             )
 
                     else:
@@ -15680,9 +20738,8 @@ def _reconcile_observe_htlc(swap, chain):
                             )
                         )
 
-                        actual_sats = int(
-                            Decimal(str(funding_output["value"]))
-                            * Decimal(100_000_000)
+                        actual_sats = btc_sats_from_coin(
+                            funding_output["value"]
                         )
 
                         if actual_sats != int(work.btc_sats):
@@ -16149,7 +21206,9 @@ def _reconcile_execution_readiness(
                 "BLAKE_SWAP_RUN_BLAKE_FEE_RESERVE must be >= 0"
             )
 
-        required = Decimal(str(swap.blake_amount)) + fee_reserve
+        required = blake_amount_decimal(
+            swap.blake_amount_base_units
+        ) + fee_reserve
         remaining = int(swap.blake_timeout) - int(blake_height)
 
         minimum_blocks = int(
@@ -16495,6 +21554,373 @@ def build_reconcile_report(swap):
         "read_only": True,
     }
 
+def command_watch_htlc(args):
+    """
+    Record this swap's HTLCs in the watch-only wallets, and report them.
+
+    Run automatically for each chain before that chain is funded; this is
+    the explicit form, for a swap funded before the watch-only wallet
+    existed, for a wallet that was recreated, or to check the answer
+    without funding anything.
+
+    A watch-only wallet is a second copy of what the swap *is*, not of the
+    keys that spend it: it holds the same descriptor with every key public,
+    so a later loss of the signing wallet leaves the outpoint observable
+    and the recovery procedure in docs/KEY_RECOVERY.md workable.
+    """
+    import json
+
+    swap = load_swap(args.swap_id)
+
+    chains = [args.chain] if args.chain else ["blake", "btc"]
+
+    results = []
+
+    for chain in chains:
+        fields = chain_dispatch(chain)
+
+        print()
+        print(f"{fields['name'].upper()} HTLC")
+        print("=" * (len(fields["name"]) + 5))
+
+        status = import_watch_only_htlc(swap, chain)
+        solvable = htlc_solvability(swap, chain)
+
+        results.append(
+            {
+                "chain": chain,
+                "wallet": status["wallet"],
+                "address": status["address"],
+                "imported": status["imported"],
+                "reason": status["reason"],
+                "solvable": solvable["solvable"],
+                "solvable_by": solvable["wallet"],
+            }
+        )
+
+        if status["imported"]:
+            print("wallet:  ", status["wallet"])
+            print("address: ", status["address"])
+            print("PASS: descriptor imported into the watch-only wallet")
+        else:
+            print("wallet:  ", status["wallet"] or "(none)")
+            print("FAIL: not imported:", status["reason"])
+
+        if solvable["solvable"]:
+            print(
+                "PASS: this HTLC is solvable by wallet "
+                f"{solvable['wallet']!r}"
+            )
+        elif solvable["solvable"] is False:
+            print(f"FAIL: not solvable: {solvable['reason']}")
+        else:
+            print(f"UNKNOWN: {solvable['reason']}")
+
+    if getattr(args, "json", False):
+        print(
+            json.dumps(
+                {
+                    "swap_id": swap.swap_id,
+                    "chains": results,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return
+
+    if not all(item["imported"] for item in results):
+        raise RuntimeError(
+            "at least one HTLC could not be recorded in a watch-only wallet"
+        )
+
+
+def command_recovery_plan(args):
+    """
+    How to recover an HTLC whose keys this wallet no longer holds.
+
+    A wallet restore, rename or re-creation that loses the private keys
+    behind an HTLC's addresses makes both the claim and the refund
+    impossible, and nothing in the swap record says so. This command is
+    read-only: it reports the exact descriptor, its checksum, the funding
+    outpoint, which branch and key belong to this participant, and whether
+    the wallet can currently spend it -- plus the import and spend steps
+    if it cannot.
+
+    The descriptor is printed in its public form. To import it into a
+    signing wallet the operator substitutes their own key (WIF or extended
+    private key) where their public key appears, then runs
+    `getdescriptorinfo` again on that exact string, because substituting a
+    key changes the checksum. `importdescriptors` requires the checksum of
+    the string being imported and rejects a missing or stale one.
+    """
+
+    swap = load_swap(args.swap_id)
+
+    try:
+        local_role, _, _ = _reconcile_local_role(swap)
+    except Exception as e:  # noqa: BLE001
+        print()
+        print("RECOVERY PLAN")
+        print("=============")
+        print("swap:", swap.swap_id)
+        print()
+        print(
+            "This record does not pin enough identities to derive the "
+            f"local protocol role ({type(e).__name__}: {e}), so the "
+            "recovery plan cannot say which branch is yours."
+        )
+        return
+
+    print()
+    print("HTLC RECOVERY PLAN")
+    print("==================")
+    print("swap:  ", swap.swap_id)
+    print("state: ", swap.state)
+    print("role:  ", local_role)
+    print()
+    print(
+        "Read-only. Nothing is imported, signed, funded or broadcast by "
+        "this command."
+    )
+
+    for chain, chain_name, cli, cli_name, wallet in (
+        ("blake", "BLAKE", blake_cli, "blake", BLAKE_WALLET),
+        ("btc", "Bitcoin", btc_cli, "btc", BTC_WALLET),
+    ):
+        tx_field = f"{chain}_funding_txid"
+        vout_field = f"{chain}_funding_vout"
+        timeout_field = (
+            "blake_timeout" if chain == "blake" else "btc_timeout"
+        )
+
+        print()
+        print(chain_name.upper())
+        print("-" * len(chain_name))
+
+        try:
+            body = htlc_descriptor_body(swap, chain)
+        except Exception as e:  # noqa: BLE001
+            print("not derivable:", f"{type(e).__name__}: {e}")
+            continue
+
+        try:
+            checksum = descriptor_checksum(body, cli)
+        except Exception as e:  # noqa: BLE001
+            print("descriptor:", body)
+            print(
+                "checksum:  could not be obtained "
+                f"({type(e).__name__}: {e})"
+            )
+            continue
+
+        print("descriptor:", f"{body}#{checksum}")
+
+        #
+        # `deriveaddresses` requires the checksum, and the checksum of
+        # this exact body is the one just obtained, so build the
+        # checksummed form rather than relying on the node's canonical
+        # rendering.
+        #
+        checksummed = f"{body}#{checksum}"
+
+        try:
+            address = (
+                derive_blake_contract_address(checksummed)
+                if chain == "blake"
+                else derive_btc_contract_address(checksummed)
+            )
+        except Exception as e:  # noqa: BLE001
+            print("address:   not derivable:", f"{type(e).__name__}: {e}")
+            continue
+
+        print("address:   ", address)
+
+        txid = getattr(swap, tx_field)
+        vout = getattr(swap, vout_field)
+
+        print(
+            "funding:   ",
+            f"{txid}:{vout}" if txid else "not recorded",
+        )
+
+        #
+        # Which branch this participant can take, and with which key.
+        #
+        if chain == "blake":
+            claimer_pub = swap.blake_bob_pub
+            refunder_pub = swap.blake_alice_pub
+            claimer_role = "bob"
+        else:
+            claimer_pub = swap.btc_alice_pub
+            refunder_pub = swap.btc_bob_pub
+            claimer_role = "alice"
+
+        if local_role == claimer_role:
+            branch = "claim"
+            own_key = claimer_pub
+        else:
+            branch = "refund"
+            own_key = refunder_pub
+
+        print(
+            "your branch:",
+            branch,
+            f"(protocol {local_role})",
+        )
+        print("your key:   ", own_key)
+        print(
+            "timeout:    ",
+            getattr(swap, timeout_field),
+            "(the refund branch is spendable at or after this height)",
+        )
+
+        descriptor_known = None
+        private_keys_enabled = None
+
+        try:
+            info = cli("getaddressinfo", address, wallet=wallet)
+            descriptor_known = bool(
+                isinstance(info, dict)
+                and info.get("solvable")
+            )
+            print(
+                "descriptor known:",
+                "yes" if descriptor_known else "no",
+                f"(wallet {wallet!r}, solvable={info.get('solvable') if isinstance(info, dict) else 'unknown'})",
+            )
+        except Exception as e:  # noqa: BLE001
+            print(
+                "descriptor known: unknown",
+                f"({type(e).__name__}: {e})",
+            )
+
+        try:
+            wallet_info = cli("getwalletinfo", wallet=wallet)
+            if isinstance(wallet_info, dict):
+                private_keys_enabled = bool(
+                    wallet_info.get("private_keys_enabled")
+                )
+
+            if private_keys_enabled is None:
+                print("private keys enabled: unknown")
+            else:
+                print(
+                    "private keys enabled:",
+                    "yes" if private_keys_enabled else "no",
+                )
+        except Exception as e:  # noqa: BLE001
+            print(
+                "private keys enabled: unknown",
+                f"({type(e).__name__}: {e})",
+            )
+
+        #
+        # `solvable` means the wallet knows enough of the descriptor/script
+        # to construct the spend.  A watch-only wallet can therefore report
+        # solvable=true while private_keys_enabled=false.  Do not describe
+        # that condition as "can spend".
+        #
+        if descriptor_known and private_keys_enabled:
+            print(
+                "signing prerequisites: present "
+                "(descriptor known and private keys enabled)"
+            )
+            print()
+            print(
+                "The signing wallet has the HTLC descriptor and private-key "
+                "capability. Actual branch-key availability is proven only "
+                "when the spend signs successfully."
+            )
+            print(f"  scripts/blake {branch}-{chain} {swap.swap_id}")
+            continue
+
+        print(
+            "signing prerequisites: not established"
+        )
+
+        print()
+        print("RECOVER IT")
+        print("~~~~~~~~~~")
+        print(
+            "1. Re-import the descriptor with your own private key in "
+            "place of your public key:"
+        )
+        print()
+        print(f"     {cli_name}-cli -rpcwallet=<wallet> getdescriptorinfo \\")
+        print(
+            f"       '{htlc_descriptor_body(swap, chain, {own_key: '<YOUR-WIF-OR-XPRV>'})}'"
+        )
+        print()
+        print(
+            "   Substituting the key changes the descriptor string, so "
+            "the checksum from this call is the one to use, not the one "
+            "printed above."
+        )
+        print()
+        print("2. Import it, with a timestamp that avoids a rescan:")
+        print()
+        print(f"     {cli_name}-cli -rpcwallet=<wallet> importdescriptors \\")
+        print(
+            '       \'[{"desc":"<descriptor>#<checksum>",'
+            '"timestamp":"now"}]\''
+        )
+        print()
+        print(
+            "   `timestamp` is required. Use \"now\" for an HTLC that "
+            "has not been funded yet; a numeric timestamp triggers a "
+            "rescan from that time minus two hours, and a single "
+            "`\"timestamp\": 0` in a batch forces a full rescan of the "
+            "whole batch."
+        )
+        print()
+        print("3. Verify, then spend:")
+        print()
+        print(f"     {cli_name}-cli -rpcwallet=<wallet> getaddressinfo {address}")
+        print(
+            "       # expect solvable=true (and ismine=true) before "
+            "spending"
+        )
+
+        if branch == "refund":
+            print()
+            print(
+                "   Refund. The refund branch signs with the wallet once "
+                "the locktime is mature:"
+            )
+            print()
+            print(
+                f"     scripts/blake refund-{chain} {swap.swap_id}"
+            )
+            print(
+                "       # the engine builds and signs it; the locktime "
+                f"must be at or after height {getattr(swap, timeout_field)}"
+            )
+        else:
+            print()
+            print(
+                "   Claim. A P2WSH claim cannot be signed from a raw "
+                "transaction over RPC: the signing path needs the SHA256 "
+                "preimage, which the node accepts only through a PSBT "
+                "input field (PSBT_IN_SHA256). The engine already builds "
+                "the claim that way:"
+            )
+            print()
+            print(
+                f"     scripts/blake claim-{chain} {swap.swap_id}"
+            )
+            print(
+                "       # requires the secret S; without it this branch "
+                "cannot be spent at all"
+            )
+
+    print()
+    print(
+        "PASS: recovery plan generated; nothing was imported, signed, "
+        "funded or broadcast"
+    )
+
+
 def command_reconcile(args):
     """Read-only protocol brain: observe, derive, recommend; never act."""
     import json
@@ -16607,23 +22033,85 @@ def _run_print_decision(report):
 
 
 
+def ignored_match_ttl_seconds():
+    """
+    Lifetime of a locally ignored market match, in seconds.
+
+    Zero (the default) means a tombstone never expires, which preserves
+    the original behaviour. A positive value bounds how long an ignored
+    match stays suppressed: an expired tombstone is both ignored and
+    removed when the tombstones are next read.
+
+    Override with BLAKE_SWAP_IGNORED_MATCH_TTL_SECONDS.
+    """
+    raw = os.environ.get(
+        "BLAKE_SWAP_IGNORED_MATCH_TTL_SECONDS",
+        "0",
+    )
+
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise RuntimeError(
+            "BLAKE_SWAP_IGNORED_MATCH_TTL_SECONDS must be an integer"
+        ) from None
+
+    if value < 0:
+        raise RuntimeError(
+            "BLAKE_SWAP_IGNORED_MATCH_TTL_SECONDS must not be negative"
+        )
+
+    return value
+
+
 def _ignored_market_match_ids():
     import json
+    import time
+
     ignore_dir = BASE_SWAP_DIR / "ignored-market-matches"
+
     if not ignore_dir.exists():
         return set()
+
+    ttl = ignored_match_ttl_seconds()
+    now = int(time.time())
+
     ignored = set()
+
     for path in ignore_dir.glob("*.json"):
         if len(path.stem) != 64:
             continue
+
         try:
             with open(path) as f:
                 data = json.load(f)
         except Exception:
             continue
+
         match_id = data.get("match_id")
-        if match_id == path.stem:
-            ignored.add(match_id)
+
+        if match_id != path.stem:
+            continue
+
+        if ttl > 0:
+            ignored_at = data.get("ignored_at")
+
+            if not isinstance(ignored_at, int):
+                # An undated tombstone cannot be aged; treat it as
+                # expired rather than suppressing a match forever.
+                ignored_at = 0
+
+            if now - ignored_at >= ttl:
+                # Expired: stop suppressing it and reclaim the file.
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+
+                continue
+
+        ignored.add(match_id)
+
     return ignored
 
 
@@ -16710,14 +22198,15 @@ def command_ignore_match(args):
         "local_only": True,
     }
 
-    tmp = path.with_suffix(".tmp")
-    with open(tmp, "w") as f:
-        json.dump(record, f, indent=2, sort_keys=True)
-        f.write("\n")
-        f.flush()
-        os.fsync(f.fileno())
-
-    os.replace(tmp, path)
+    #
+    # The tombstone is what stops this match being offered again, so it
+    # has to outlive the process that wrote it.
+    #
+    atomic_write_json(
+        path,
+        record,
+        fsync_directory=True,
+    )
 
     print()
     print("MARKET MATCH IGNORED")
@@ -16801,19 +22290,11 @@ def command_next(args):
     # A. Authenticated Bob accept messages waiting to be imported.
     #    This is coordination only: no funds move.
     # --------------------------------------------------------------
-    for path in sorted(BASE_SWAP_DIR.glob("*.json")):
-        if len(path.stem) != 12:
-            continue
+    for path in local_swap_paths():
 
-        try:
-            swap = load_swap(
-                path.stem,
-                role=os.environ.get(
-                    "BLAKE_SWAP_ROLE",
-                    "alice",
-                ),
-            )
-        except Exception:
+        swap = load_local_swap(path)
+
+        if swap is None:
             continue
 
         if swap.state != State.OFFERED.value:
@@ -17037,8 +22518,8 @@ def command_next(args):
 
                 if (
                     match_created_at <= 0
-                    or match_created_at > now + 300
-                    or now - match_created_at > 3600
+                    or match_created_at > now + FUTURE_SKEW_SECONDS
+                    or now - match_created_at > freshness_seconds
                 ):
                     continue
 
@@ -17281,19 +22762,11 @@ def command_next(args):
     # --------------------------------------------------------------
     resumable = []
 
-    for path in sorted(BASE_SWAP_DIR.glob("*.json")):
-        if len(path.stem) != 12:
-            continue
+    for path in local_swap_paths():
 
-        try:
-            swap = load_swap(
-                path.stem,
-                role=os.environ.get(
-                    "BLAKE_SWAP_ROLE",
-                    "alice",
-                ),
-            )
-        except Exception:
+        swap = load_local_swap(path)
+
+        if swap is None:
             continue
 
         if me not in {
@@ -17411,19 +22884,11 @@ def command_next(args):
     # --------------------------------------------------------------
     funding_ready = []
 
-    for path in sorted(BASE_SWAP_DIR.glob("*.json")):
-        if len(path.stem) != 12:
-            continue
+    for path in local_swap_paths():
 
-        try:
-            swap = load_swap(
-                path.stem,
-                role=os.environ.get(
-                    "BLAKE_SWAP_ROLE",
-                    "alice",
-                ),
-            )
-        except Exception:
+        swap = load_local_swap(path)
+
+        if swap is None:
             continue
 
         if swap.state != State.OFFERED.value:
@@ -17524,6 +22989,38 @@ def command_next(args):
     )
 
 
+def dashboard_solvability(items):
+    """
+    Per-chain HTLC solvability for the swaps that still need something.
+
+    Settled swaps are not asked about: their HTLC is spent, so the answer
+    would cost two RPCs per chain and mean nothing. A swap with no HTLC
+    yet -- a placeholder offer, say -- reports `solvable: None` rather
+    than a warning, because it has not got one to solve.
+    """
+    status = {}
+
+    for item in items:
+        swap = item["swap"]
+        per_chain = {}
+
+        for chain in ("blake", "btc"):
+            try:
+                per_chain[chain] = htlc_solvability(swap, chain)
+            except Exception as e:
+                per_chain[chain] = {
+                    "chain": chain,
+                    "address": None,
+                    "wallet": None,
+                    "solvable": None,
+                    "reason": f"{type(e).__name__}: {e}",
+                }
+
+        status[swap.swap_id] = per_chain
+
+    return status
+
+
 def command_dashboard(args):
     import contextlib
     import io
@@ -17604,19 +23101,11 @@ def command_dashboard(args):
         }
         return mapping.get(action, str(action))
 
-    for path in sorted(BASE_SWAP_DIR.glob("*.json")):
-        if len(path.stem) != 12:
-            continue
+    for path in local_swap_paths():
 
-        try:
-            swap = load_swap(
-                path.stem,
-                role=os.environ.get(
-                    "BLAKE_SWAP_ROLE",
-                    "alice",
-                ),
-            )
-        except Exception:
+        swap = load_local_swap(path)
+
+        if swap is None:
             continue
 
         if me not in {
@@ -17654,9 +23143,7 @@ def command_dashboard(args):
     archive_dir = BASE_SWAP_DIR / "archive"
 
     if archive_dir.exists():
-        for path in sorted(archive_dir.glob("*.json")):
-            if len(path.stem) != 12:
-                continue
+        for path in local_swap_paths(archive_dir):
 
             try:
                 with open(path) as f:
@@ -17699,12 +23186,38 @@ def command_dashboard(args):
             "status": outcome_label(swap, report),
             "action": action_text(report),
             "trade": {
+                #
+                # `blake_amount` is the display value and has always been
+                # a JSON number. `blake_amount_base_units` is the exact
+                # integer the state file and the wire carry, added
+                # alongside rather than in place of it so no existing
+                # consumer's type changes.
+                #
                 "blake_amount": swap.blake_amount,
+                "blake_amount_base_units": (
+                    swap.blake_amount_base_units
+                ),
                 "btc_sats": swap.btc_sats,
             },
             "chains": {
                 "blake_status": blake_report.get("status"),
                 "btc_status": btc_report.get("status"),
+                #
+                # Whether a loaded wallet can solve the HTLC: True,
+                # False, or None when there is no HTLC yet or no chain to
+                # ask. A participant who cannot solve a funded HTLC is the
+                # condition docs/KEY_RECOVERY.md exists for.
+                #
+                "blake_solvable": (
+                    solvability.get(swap.swap_id, {})
+                    .get("blake", {})
+                    .get("solvable")
+                ),
+                "btc_solvable": (
+                    solvability.get(swap.swap_id, {})
+                    .get("btc", {})
+                    .get("solvable")
+                ),
             },
             "transactions": {
                 "blake_funding_txid": swap.blake_funding_txid,
@@ -17715,6 +23228,12 @@ def command_dashboard(args):
                 "blake_refund_txid": swap.blake_refund_txid,
             },
         }
+
+    #
+    # Only the swaps that still need something are asked about, and only
+    # once: the answer is used by both the JSON view and the human one.
+    #
+    solvability = dashboard_solvability(active + attention)
 
     if getattr(args, "json", False):
         result = {
@@ -17841,13 +23360,42 @@ def command_dashboard(args):
     print("settled:   ", len(settled))
     print("archived:  ", len(archived))
 
+    #
+    # Only printed when there is something to say, so the usual output is
+    # unchanged. A live swap whose HTLC no loaded wallet can solve is the
+    # failure docs/KEY_RECOVERY.md exists for, and it is silent otherwise:
+    # the swap looks normal in every other line above.
+    #
+    unsolvable = [
+        (item["swap"].swap_id, chain, status)
+        for item in active + attention
+        for chain, status in solvability.get(
+            item["swap"].swap_id, {}
+        ).items()
+        if status["solvable"] is False
+    ]
+
+    if unsolvable:
+        print()
+        print("HTLCs NOT SOLVABLE BY A LOADED WALLET")
+        print("=====================================")
+
+        for swap_id, chain, status in unsolvable:
+            print(f"{swap_id}  {chain:<5}  {status['reason']}")
+
+        print()
+        print(
+            "Record the descriptor with "
+            "`scripts/blake engine watch-htlc <swap-id>`, or follow"
+        )
+        print("docs/KEY_RECOVERY.md if the signing keys are already gone.")
+
 
 
 def command_dismiss(args):
     import contextlib
     import io
     import json
-    import shutil
 
     prefix = args.swap_id.strip().lower()
 
@@ -17858,9 +23406,7 @@ def command_dismiss(args):
 
     matches = []
 
-    for path in sorted(BASE_SWAP_DIR.glob("*.json")):
-        if len(path.stem) != 12:
-            continue
+    for path in local_swap_paths():
         if path.stem.startswith(prefix):
             matches.append(path)
 
@@ -17881,13 +23427,23 @@ def command_dismiss(args):
 
     path = matches[0]
 
-    swap = load_swap(
-        path.stem,
-        role=os.environ.get(
-            "BLAKE_SWAP_ROLE",
-            "alice",
-        ),
-    )
+    swap = load_swap(path.stem)
+
+    #
+    # Dismissal archives a local record. Refuse to archive a swap this
+    # participant is not a party to, so a shared or mis-pointed state
+    # root cannot be used to retire somebody else's swap.
+    #
+    me = current_nostr_pubkey()
+
+    if me not in (
+        swap.nostr_alice_pub,
+        swap.nostr_bob_pub,
+    ):
+        raise RuntimeError(
+            "SECURITY FAILURE: refusing to dismiss a swap this "
+            "participant is not a party to"
+        )
 
     try:
         with contextlib.redirect_stdout(io.StringIO()):
@@ -18031,13 +23587,24 @@ def command_resume_all(args):
 
     Initial BLAKE funding is not performed here.
     """
+    guard_mainnet_spend(None)
+
     import json as _json
     from types import SimpleNamespace
+
+    me = current_nostr_pubkey()
 
     candidates = []
     attention = []
 
-    for path in sorted(BASE_SWAP_DIR.glob("*.json")):
+    for path in local_swap_paths():
+        #
+        # Only canonical local swap records reach this loop: a 12-hex
+        # stem that names the swap. Anything else in the state root is
+        # not ours to drive.
+        #
+        stem = path.stem
+
         try:
             with open(path) as f:
                 data = _json.load(f)
@@ -18047,12 +23614,31 @@ def command_resume_all(args):
             )
             continue
 
+        if not isinstance(data, dict):
+            attention.append((stem, "state file is not an object"))
+            continue
+
         swap_id = data.get("swap_id")
-        if not isinstance(swap_id, str):
+
+        if swap_id != stem:
+            attention.append(
+                (stem, "state file name does not match its swap_id")
+            )
+            continue
+
+        #
+        # Never drive a swap this participant is not a party to. The
+        # record's pinned Nostr identities are the authority; the local
+        # protocol role is derived from them elsewhere.
+        #
+        if me not in (
+            data.get("nostr_alice_pub"),
+            data.get("nostr_bob_pub"),
+        ):
             continue
 
         try:
-            swap = load_swap(swap_id, role="alice")
+            swap = load_swap(swap_id)
             report = build_reconcile_report(swap)
         except Exception as e:
             attention.append(
@@ -18135,18 +23721,7 @@ def command_resume_all(args):
 
 
 def command_resume(args):
-    requested_prefix = getattr(
-        args,
-        "swap_id",
-        None,
-    )
-
-    if requested_prefix is None:
-        requested_prefix = getattr(
-            args,
-            "swap_prefix",
-            None,
-        )
+    guard_mainnet_spend(getattr(args, "swap_id", None))
 
     import contextlib
     import io
@@ -18157,28 +23732,33 @@ def command_resume(args):
     attention = []
     explicit = getattr(args, "swap_id", None)
 
-    for path in sorted(BASE_SWAP_DIR.glob("*.json")):
-        if len(path.stem) != 12:
+    #
+    # Validate the prefix before scanning. Doing it inside the loop made
+    # the guard dependent on there being at least one swap file, so with
+    # an empty state root a three-character prefix was reported as "no
+    # swap matches" instead of "prefix is too short".
+    #
+    requested_prefix = None
+
+    if explicit is not None:
+        requested_prefix = explicit.strip().lower()
+
+        if len(requested_prefix) < 4:
+            raise ValueError(
+                "swap ID prefix is too short; use at least 4 characters"
+            )
+
+    for path in local_swap_paths():
+
+        if (
+            requested_prefix is not None
+            and not path.stem.startswith(requested_prefix)
+        ):
             continue
 
-        if explicit is not None:
-            prefix = explicit.strip().lower()
-            if len(prefix) < 4:
-                raise ValueError(
-                    "swap ID prefix is too short; use at least 4 characters"
-                )
-            if not path.stem.startswith(prefix):
-                continue
+        swap = load_local_swap(path)
 
-        try:
-            swap = load_swap(
-                path.stem,
-                role=os.environ.get(
-                    "BLAKE_SWAP_ROLE",
-                    "alice",
-                ),
-            )
-        except Exception:
+        if swap is None:
             continue
 
         if me not in {
@@ -18221,12 +23801,14 @@ def command_resume(args):
         all_matches = resumable + attention
 
         if not all_matches:
-                        # A terminal swap is deliberately excluded from the live
+            #
+            # A terminal swap is deliberately excluded from the live
             # resume queue, but an explicit prefix should still return
             # a friendly terminal result.
+            #
             terminal_matches = []
 
-            for path in sorted(BASE_SWAP_DIR.glob("*.json")):
+            for path in local_swap_paths():
                 try:
                     with open(path) as f:
                         data = json.load(f)
@@ -18239,7 +23821,7 @@ def command_resume(args):
                 if (
                     isinstance(swap_id, str)
                     and requested_prefix is not None
-                and swap_id.startswith(requested_prefix)
+                    and swap_id.startswith(requested_prefix)
                     and state in (
                         State.COMPLETE.value,
                         State.BLAKE_REFUNDED.value,
@@ -18399,13 +23981,24 @@ def command_resume(args):
         SimpleNamespace(
             swap_id=swap.swap_id,
             max_steps=int(getattr(args, "max_steps", 6)),
+            fee_rate=getattr(args, "fee_rate", None),
         )
     )
 
 
 
 def command_run(args):
+    guard_mainnet_spend(getattr(args, "swap_id", None))
+
     from types import SimpleNamespace
+
+    #
+    # The driver may be reached from `run` (which declares --fee-rate) or
+    # from `resume`, which passes this namespace on. The defensive read
+    # keeps a caller that constructs a namespace by hand -- the tests do
+    # -- meaningful: no parameter means "use the environment".
+    #
+    fee_rate = getattr(args, "fee_rate", None)
 
     safe_actions = {
         "sync-funding",
@@ -18440,290 +24033,280 @@ def command_run(args):
         "POLICY: BLAKE funding and Nostr publication are disabled"
     )
 
-    for step in range(1, max_steps + 1):
-        swap = load_swap(args.swap_id, role="alice")
-        report = build_reconcile_report(swap)
+    #
+    # Contain one step's failure so a mid-swap exception reports
+    # which step failed and stops cleanly, instead of unwinding the
+    # whole driver with a bare traceback after an unknown amount of
+    # progress.
+    #
+    current_step = 0
 
-        print()
-        print(f"RECONCILIATION {step}")
-        print("----------------")
-        _run_print_decision(report)
-
-        action = report.get("next_action")
-        decision_class = report.get("decision_class")
-        role = report.get("protocol_role")
-
-        if decision_class == "settled":
-            print()
-            print("RUN RESULT: settled; no action required")
-            return
-
-        if decision_class == "waiting":
-            print()
-            print("RUN RESULT: waiting for counterparty or chain condition")
-            return
-
-        if decision_class == "manual-attention":
-            print()
-            print("RUN RESULT: manual attention required")
-            print("PASS: runner refused to guess or mutate state")
-            return
-
-        if action in economic_actions:
-            print()
-            print("ACTION REQUIRED")
-            print("===============")
-            print(f"{action} is currently recommended by the reconciler")
-            print()
-            print("Automatic economic actions are disabled in this runner version.")
-            print("PASS: no funds were moved")
-            return
-
-
-        # Funding remains manual in this phase, but expose
-        # whether the local machine is actually capable of it.
-        if (
-            action in economic_actions
-            and report.get("readiness", {}).get("checked")
-        ):
-            readiness = report["readiness"]
+    try:
+        for step in range(1, max_steps + 1):
+            current_step = step
+            swap = load_swap(args.swap_id)
+            report = build_reconcile_report(swap)
 
             print()
-            print("EXECUTION READINESS")
-            print("-------------------")
-            print(
-                "ready:",
-                "yes" if readiness.get("ready") else "no",
-            )
+            print(f"RECONCILIATION {step}")
+            print("----------------")
+            _run_print_decision(report)
 
-            for item in readiness.get("reasons", []):
-                print(" -", item)
+            action = report.get("next_action")
+            decision_class = report.get("decision_class")
+            role = report.get("protocol_role")
 
-        if action not in safe_actions:
-            print()
-            print(
-                "RUN RESULT: refusing unrecognized or "
-                f"non-allowlisted action: {action!r}"
-            )
-            print("PASS: no automatic action was executed")
-            return
-
-        if role not in ("alice", "bob"):
-            print()
-            print(
-                "RUN RESULT: protocol role is not securely known; "
-                "refusing automatic action"
-            )
-            return
-
-        if action == "claim-btc":
-            if role != "alice":
-                raise RuntimeError(
-                    "SECURITY FAILURE: automatic claim-btc "
-                    "requires current participant to be protocol Alice"
-                )
-
-            if report.get("blake", {}).get("status") != "funded":
+            if decision_class == "settled":
                 print()
-                print("RUN RESULT: refusing automatic claim-btc")
-                print("reason: BLAKE HTLC is not confirmed and unspent")
+                print("RUN RESULT: settled; no action required")
                 return
 
-            if report.get("btc", {}).get("status") != "funded":
+            if decision_class == "waiting":
                 print()
-                print("RUN RESULT: refusing automatic claim-btc")
-                print("reason: Bitcoin HTLC is not confirmed and unspent")
+                print("RUN RESULT: waiting for counterparty or chain condition")
                 return
 
-            secret = report.get("secret", {})
-            if not (
-                secret.get("known")
-                and secret.get("source") == "locally-generated"
-                and secret.get("hash_matches") is True
-            ):
+            if decision_class == "manual-attention":
                 print()
-                print("RUN RESULT: refusing automatic claim-btc")
-                print("reason: protocol Alice secret preconditions are not proven")
+                print("RUN RESULT: manual attention required")
+                print("PASS: runner refused to guess or mutate state")
                 return
 
-            min_blocks = int(
-                os.environ.get(
-                    "BLAKE_SWAP_RUN_MIN_BTC_CLAIM_BLOCKS",
-                    "2",
-                )
-            )
-
-            if min_blocks < 1:
-                raise ValueError(
-                    "BLAKE_SWAP_RUN_MIN_BTC_CLAIM_BLOCKS must be >= 1"
-                )
-
-            remaining = int(
-                report.get("timeouts", {}).get(
-                    "btc_blocks_remaining",
-                    -1,
-                )
-            )
-
-            if remaining < min_blocks:
+            if action in economic_actions:
                 print()
-                print("RUN RESULT: refusing automatic claim-btc")
+                print("ACTION REQUIRED")
+                print("===============")
+                print(f"{action} is currently recommended by the reconciler")
+                print()
+                print("Automatic economic actions are disabled in this runner version.")
+                print("PASS: no funds were moved")
+                return
+
+            if action not in safe_actions:
+                print()
                 print(
-                    "reason: Bitcoin timeout margin is too small "
-                    f"({remaining} blocks remaining; minimum {min_blocks})"
+                    "RUN RESULT: refusing unrecognized or "
+                    f"non-allowlisted action: {action!r}"
                 )
+                print("PASS: no automatic action was executed")
                 return
 
-
-        if action == "fund-btc":
-            if role != "bob":
-                raise RuntimeError(
-                    "SECURITY FAILURE: automatic fund-btc "
-                    "requires current participant to be protocol Bob"
-                )
-
-            readiness = report.get("readiness", {})
-
-            if not readiness.get("checked"):
+            if role not in ("alice", "bob"):
                 print()
-                print("RUN RESULT: refusing automatic fund-btc")
-                print("reason: funding readiness was not evaluated")
-                return
-
-            if readiness.get("ready") is not True:
-                print()
-                print("RUN RESULT: refusing automatic fund-btc")
-                print("reason: local funding readiness did not pass")
-
-                for item in readiness.get("reasons", []):
-                    print(" -", item)
-
-                return
-
-            if report.get("blake", {}).get("status") != "funded":
-                print()
-                print("RUN RESULT: refusing automatic fund-btc")
-                print("reason: BLAKE HTLC is not confirmed and unspent")
-                return
-
-            if report.get("btc", {}).get("status") != "absent":
-                print()
-                print("RUN RESULT: refusing automatic fund-btc")
-                print("reason: Bitcoin funding is no longer absent")
-                return
-
-
-        if action == "refund-btc":
-            if role != "bob":
-                raise RuntimeError(
-                    "SECURITY FAILURE: automatic refund-btc "
-                    "requires current participant to be protocol Bob"
-                )
-
-            if report.get("checkpoint_state") != State.BTC_FUNDED.value:
-                print()
-                print("RUN RESULT: refusing automatic refund-btc")
-                print("reason: local checkpoint is not BTC_FUNDED")
-                return
-
-            if report.get("btc", {}).get("status") != "funded":
-                print()
-                print("RUN RESULT: refusing automatic refund-btc")
-                print("reason: Bitcoin HTLC is not confirmed and unspent")
-                return
-
-            if int(report.get("timeouts", {}).get("btc_blocks_remaining", 1)) > 0:
-                print()
-                print("RUN RESULT: refusing automatic refund-btc")
-                print("reason: Bitcoin refund timelock is not mature")
-                return
-
-        if action == "refund-blake":
-            if role != "alice":
-                raise RuntimeError(
-                    "SECURITY FAILURE: automatic refund-blake "
-                    "requires current participant to be protocol Alice"
-                )
-
-            if report.get("checkpoint_state") not in {
-                State.BLAKE_FUNDED.value,
-                State.BTC_REFUNDED.value,
-            }:
-                print()
-                print("RUN RESULT: refusing automatic refund-blake")
-                print("reason: local checkpoint is not refund-eligible")
-                return
-
-            if report.get("blake", {}).get("status") != "funded":
-                print()
-                print("RUN RESULT: refusing automatic refund-blake")
-                print("reason: BLAKE HTLC is not confirmed and unspent")
-                return
-
-            if (
-                report.get("checkpoint_state")
-                == State.BLAKE_FUNDED.value
-                and report.get("btc", {}).get("status") != "absent"
-            ):
-                print()
-                print("RUN RESULT: refusing automatic refund-blake")
                 print(
-                    "reason: pre-BTC refund requires "
-                    "Bitcoin funding to be independently absent"
+                    "RUN RESULT: protocol role is not securely known; "
+                    "refusing automatic action"
                 )
                 return
 
-            if int(report.get("timeouts", {}).get("blake_blocks_remaining", 1)) > 0:
-                print()
-                print("RUN RESULT: refusing automatic refund-blake")
-                print("reason: BLAKE refund timelock is not mature")
-                return
+            if action == "claim-btc":
+                if role != "alice":
+                    raise RuntimeError(
+                        "SECURITY FAILURE: automatic claim-btc "
+                        "requires current participant to be protocol Alice"
+                    )
 
-        print()
-        print("AUTOMATIC ACTION")
-        print("================")
-        print(action)
-        print()
+                if report.get("blake", {}).get("status") != "funded":
+                    print()
+                    print("RUN RESULT: refusing automatic claim-btc")
+                    print("reason: BLAKE HTLC is not confirmed and unspent")
+                    return
 
-        ns = SimpleNamespace(
-            swap_id=args.swap_id,
-            role=role,
-        )
+                if report.get("btc", {}).get("status") != "funded":
+                    print()
+                    print("RUN RESULT: refusing automatic claim-btc")
+                    print("reason: Bitcoin HTLC is not confirmed and unspent")
+                    return
 
-        if action == "sync-funding":
-            command_sync_funding(ns)
-        elif action == "sync-settlement":
-            command_sync_settlement(ns)
-        elif action == "complete":
-            command_complete(ns)
+                secret = report.get("secret", {})
+                if not (
+                    secret.get("known")
+                    and secret.get("source") == "locally-generated"
+                    and secret.get("hash_matches") is True
+                ):
+                    print()
+                    print("RUN RESULT: refusing automatic claim-btc")
+                    print("reason: protocol Alice secret preconditions are not proven")
+                    return
 
-        elif action == "claim-blake":
-            if role != "bob":
-                raise RuntimeError(
-                    "SECURITY FAILURE: automatic claim-blake "
-                    "requires current participant to be protocol Bob"
+                min_blocks = claim_margin_blocks()
+
+                remaining = int(
+                    report.get("timeouts", {}).get(
+                        "btc_blocks_remaining",
+                        -1,
+                    )
                 )
 
-            command_claim_blake(ns)
+                # Same boundary as require_claim_margin: height >=
+                # timeout - margin is remaining <= margin.
+                if remaining <= min_blocks:
+                    print()
+                    print("RUN RESULT: refusing automatic claim-btc")
+                    print(
+                        "reason: Bitcoin timeout margin is too small "
+                        f"({remaining} blocks remaining; minimum {min_blocks})"
+                    )
+                    return
 
-        elif action == "claim-btc":
-            command_claim_btc(ns)
 
-        elif action == "fund-btc":
-            command_fund_btc(ns)
+            if action == "fund-btc":
+                if role != "bob":
+                    raise RuntimeError(
+                        "SECURITY FAILURE: automatic fund-btc "
+                        "requires current participant to be protocol Bob"
+                    )
 
-        elif action == "refund-btc":
-            command_refund_btc(ns)
+                readiness = report.get("readiness", {})
 
-        elif action == "refund-blake":
-            command_refund_blake(ns)
+                if not readiness.get("checked"):
+                    print()
+                    print("RUN RESULT: refusing automatic fund-btc")
+                    print("reason: funding readiness was not evaluated")
+                    return
 
-        else:
-            raise RuntimeError("Internal runner allowlist mismatch")
+                if readiness.get("ready") is not True:
+                    print()
+                    print("RUN RESULT: refusing automatic fund-btc")
+                    print("reason: local funding readiness did not pass")
 
+                    for item in readiness.get("reasons", []):
+                        print(" -", item)
+
+                    return
+
+                if report.get("blake", {}).get("status") != "funded":
+                    print()
+                    print("RUN RESULT: refusing automatic fund-btc")
+                    print("reason: BLAKE HTLC is not confirmed and unspent")
+                    return
+
+                if report.get("btc", {}).get("status") != "absent":
+                    print()
+                    print("RUN RESULT: refusing automatic fund-btc")
+                    print("reason: Bitcoin funding is no longer absent")
+                    return
+
+
+            if action == "refund-btc":
+                if role != "bob":
+                    raise RuntimeError(
+                        "SECURITY FAILURE: automatic refund-btc "
+                        "requires current participant to be protocol Bob"
+                    )
+
+                if report.get("checkpoint_state") != State.BTC_FUNDED.value:
+                    print()
+                    print("RUN RESULT: refusing automatic refund-btc")
+                    print("reason: local checkpoint is not BTC_FUNDED")
+                    return
+
+                if report.get("btc", {}).get("status") != "funded":
+                    print()
+                    print("RUN RESULT: refusing automatic refund-btc")
+                    print("reason: Bitcoin HTLC is not confirmed and unspent")
+                    return
+
+                if int(report.get("timeouts", {}).get("btc_blocks_remaining", 1)) > 0:
+                    print()
+                    print("RUN RESULT: refusing automatic refund-btc")
+                    print("reason: Bitcoin refund timelock is not mature")
+                    return
+
+            if action == "refund-blake":
+                if role != "alice":
+                    raise RuntimeError(
+                        "SECURITY FAILURE: automatic refund-blake "
+                        "requires current participant to be protocol Alice"
+                    )
+
+                if report.get("checkpoint_state") not in {
+                    State.BLAKE_FUNDED.value,
+                    State.BTC_REFUNDED.value,
+                }:
+                    print()
+                    print("RUN RESULT: refusing automatic refund-blake")
+                    print("reason: local checkpoint is not refund-eligible")
+                    return
+
+                if report.get("blake", {}).get("status") != "funded":
+                    print()
+                    print("RUN RESULT: refusing automatic refund-blake")
+                    print("reason: BLAKE HTLC is not confirmed and unspent")
+                    return
+
+                if (
+                    report.get("checkpoint_state")
+                    == State.BLAKE_FUNDED.value
+                    and report.get("btc", {}).get("status") != "absent"
+                ):
+                    print()
+                    print("RUN RESULT: refusing automatic refund-blake")
+                    print(
+                        "reason: pre-BTC refund requires "
+                        "Bitcoin funding to be independently absent"
+                    )
+                    return
+
+                if int(report.get("timeouts", {}).get("blake_blocks_remaining", 1)) > 0:
+                    print()
+                    print("RUN RESULT: refusing automatic refund-blake")
+                    print("reason: BLAKE refund timelock is not mature")
+                    return
+
+            print()
+            print("AUTOMATIC ACTION")
+            print("================")
+            print(action)
+            print()
+
+            ns = SimpleNamespace(
+                swap_id=args.swap_id,
+                role=role,
+                fee_rate=fee_rate,
+            )
+
+            if action == "sync-funding":
+                command_sync_funding(ns)
+            elif action == "sync-settlement":
+                command_sync_settlement(ns)
+            elif action == "complete":
+                command_complete(ns)
+
+            elif action == "claim-blake":
+                if role != "bob":
+                    raise RuntimeError(
+                        "SECURITY FAILURE: automatic claim-blake "
+                        "requires current participant to be protocol Bob"
+                    )
+
+                command_claim_blake(ns)
+
+            elif action == "claim-btc":
+                command_claim_btc(ns)
+
+            elif action == "fund-btc":
+                command_fund_btc(ns)
+
+            elif action == "refund-btc":
+                command_refund_btc(ns)
+
+            elif action == "refund-blake":
+                command_refund_blake(ns)
+
+            else:
+                raise RuntimeError("Internal runner allowlist mismatch")
+
+            print()
+            print("PASS: automatic action completed; reconciling again")
+
+    except Exception as e:
         print()
-        print("PASS: automatic action completed; reconciling again")
-
+        print("RUN RESULT: step failed")
+        print(f"step:  {current_step} of {max_steps}")
+        print(f"error: {type(e).__name__}: {e}")
+        print("PASS: no further automatic action was attempted")
+        raise SystemExit(1) from e
     print()
     print("RUN RESULT")
     print("==========")
@@ -18734,7 +24317,72 @@ def command_run(args):
     )
 
 
+
+def command_mainnet_preflight(args):
+    """Verify configured mainnet RPC endpoints without wallet operations."""
+    if BLAKE_NETWORK != "main":
+        raise ChainConfigurationError(
+            "mainnet-preflight requires BLAKE_SWAP_BLAKE_NETWORK=main"
+        )
+
+    # Keep this height and these two hashes identical to HEIGHT and
+    # the checkpoint hashes in scripts/mainnet-preflight. See that
+    # script's header for how to move the checkpoint forward.
+    checkpoints = (
+        (
+            "BTC",
+            btc_cli,
+            "00000000000000000001d82da6ecccf08e07afa383f9212b0e1b95cc72430c00",
+        ),
+        (
+            "BLAKE",
+            blake_cli,
+            "0000000000000050c1e5f69672f459293be14f46e5a494e7a8c8541396f18eeb",
+        ),
+    )
+
+    for label, cli, expected in checkpoints:
+        info = cli("getblockchaininfo")
+
+        if info.get("chain") != "main":
+            raise ChainConfigurationError(
+                f"{label}: RPC endpoint is not mainnet"
+            )
+
+        if info.get("initialblockdownload") is not False:
+            raise ChainConfigurationError(
+                f"{label}: node has not completed IBD"
+            )
+
+        if int(info.get("blocks", -1)) < 961640:
+            raise ChainConfigurationError(
+                f"{label}: node is below checkpoint height"
+            )
+
+        actual = cli("getblockhash", 961640)
+
+        if actual != expected:
+            raise ChainConfigurationError(
+                f"{label}: checkpoint mismatch; wrong chain or endpoint"
+            )
+
+        print(f"PASS  {label} mainnet identity")
+        print(f"      height: {info['blocks']}")
+
+    print()
+    print("PASS  Both configured mainnet endpoints verified")
+    print(
+        "NOTE  No wallet or transaction operations were performed."
+    )
+    print(
+        "NOTE  blake-for-btc settlement still requires "
+        "BLAKE_SWAP_MAINNET_BLAKE_FOR_BTC=1."
+    )
+
 def main():
+    global _MAINNET_DISCOVERY_ACTIVE
+    global _MAINNET_SETTLEMENT_ACTIVE
+
     parser = argparse.ArgumentParser(
         description="BTC/BLAKE atomic swap prototype"
     )
@@ -18743,6 +24391,12 @@ def main():
         dest="command",
         required=True,
     )
+
+    p = sub.add_parser(
+        "mainnet-preflight",
+        help="Read-only verification of both configured mainnet nodes",
+    )
+    p.set_defaults(func=command_mainnet_preflight)
 
     # new
     p = sub.add_parser(
@@ -18795,27 +24449,31 @@ def main():
     p.add_argument("swap_id")
     p.set_defaults(func=command_show)
 
-    # advance
-    p = sub.add_parser(
-        "advance",
-        help="Advance swap state"
-    )
+    # Test-only state transition probe.
+    #
+    # This intentionally bypasses chain-evidence checks and therefore
+    # must never be exposed as a production command.
+    if os.environ.get("BLAKE_SWAP_TEST_MODE") == "1":
+        p = sub.add_parser(
+            "advance",
+            help="TEST ONLY: advance swap state"
+        )
 
-    p.add_argument("swap_id")
+        p.add_argument("swap_id")
 
-    p.add_argument(
-        "state",
-        choices=[x.value for x in State],
-    )
+        p.add_argument(
+            "state",
+            choices=[x.value for x in State],
+        )
 
-    p.add_argument(
-        "--role",
-        choices=["alice", "bob"],
-        required=True,
-        help="Protocol role whose local state is advanced",
-    )
+        p.add_argument(
+            "--role",
+            choices=["alice", "bob"],
+            required=True,
+            help="Protocol role whose local state is advanced",
+        )
 
-    p.set_defaults(func=command_advance)
+        p.set_defaults(func=command_advance)
 
     # list
     p = sub.add_parser(
@@ -18866,6 +24524,16 @@ def main():
 
     p.add_argument("swap_id")
 
+    p.add_argument(
+        "--clear-stale-intent",
+        action="store_true",
+        help=(
+            "Clear a funding intent that no confirmed payment "
+            "explains. Use only after verifying that no funding "
+            "transaction was broadcast."
+        ),
+    )
+
     p.set_defaults(
         func=command_refresh_timeouts
     )
@@ -18903,6 +24571,7 @@ def main():
     )
 
     p.add_argument("swap_id")
+    add_settlement_fee_rate_argument(p)
     p.set_defaults(func=command_claim_btc)
 
     # extract-secret
@@ -18921,6 +24590,7 @@ def main():
     )
 
     p.add_argument("swap_id")
+    add_settlement_fee_rate_argument(p)
     p.set_defaults(func=command_claim_blake)
 
     # refund-blake
@@ -18930,6 +24600,7 @@ def main():
     )
 
     p.add_argument("swap_id")
+    add_settlement_fee_rate_argument(p)
     p.set_defaults(func=command_refund_blake)
 
     # refund-btc
@@ -18939,6 +24610,7 @@ def main():
     )
 
     p.add_argument("swap_id")
+    add_settlement_fee_rate_argument(p)
     p.set_defaults(func=command_refund_btc)
 
     # Discover public BLAKE/BTC offers.
@@ -19022,6 +24694,18 @@ def main():
             "blake-for-btc or btc-for-blake "
             "(default: blake-for-btc)"
         ),
+    )
+
+    p.add_argument(
+        "--request-id",
+        default=None,
+        help="Persistent publication request identifier",
+    )
+
+    p.add_argument(
+        "--journal-dir",
+        default=None,
+        help="Persistent publication journal directory",
     )
 
     p.set_defaults(
@@ -19189,6 +24873,18 @@ def main():
 
     p.add_argument("offer_id")
 
+    p.add_argument(
+        "--request-id",
+        default=None,
+        help="Persistent publication request identifier",
+    )
+
+    p.add_argument(
+        "--journal-dir",
+        default=None,
+        help="Persistent publication journal directory",
+    )
+
     p.set_defaults(
         func=command_cancel_market_offer
     )
@@ -19207,6 +24903,27 @@ def main():
         help="Bob imports a published offer"
     )
     p.add_argument("swap_id")
+
+    p.add_argument(
+        "--expected-alice-pub",
+        default=None,
+        help=(
+            "Require the offer to be signed by this exact Nostr "
+            "identity. Required over Nostr unless "
+            "--allow-unpinned-author is given."
+        ),
+    )
+
+    p.add_argument(
+        "--allow-unpinned-author",
+        action="store_true",
+        help=(
+            "Over Nostr, accept whichever author the relay returns. "
+            "Only safe when the offer's author is authenticated by "
+            "another means, such as a maker-signed market match."
+        ),
+    )
+
     p.set_defaults(
         func=command_accept_offer
     )
@@ -19388,6 +25105,44 @@ def main():
     )
 
     p = sub.add_parser(
+        "watch-htlc",
+        help=(
+            "Record this swap's HTLC descriptors in the watch-only "
+            "wallets, so a funded swap stays observable after a key loss"
+        ),
+    )
+
+    p.add_argument("swap_id")
+
+    p.add_argument(
+        "--chain",
+        choices=["blake", "btc"],
+        default=None,
+        help="Only this chain (default: both)",
+    )
+
+    p.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON",
+    )
+
+    p.set_defaults(func=command_watch_htlc)
+
+    p = sub.add_parser(
+        "recovery-plan",
+        help=(
+            "Show how to recover an HTLC whose keys this wallet no "
+            "longer holds: the descriptor, its checksum, and the "
+            "import and spend steps"
+        ),
+    )
+
+    p.add_argument("swap_id")
+
+    p.set_defaults(func=command_recovery_plan)
+
+    p = sub.add_parser(
         "reconcile",
         help=(
             "Read-only reconciliation of local state, both chains, "
@@ -19497,6 +25252,8 @@ def main():
         ),
     )
 
+    add_settlement_fee_rate_argument(p)
+
     p.set_defaults(
         func=command_resume
     )
@@ -19521,6 +25278,8 @@ def main():
         ),
     )
 
+    add_settlement_fee_rate_argument(p)
+
     p.set_defaults(func=command_run)
 
 
@@ -19537,13 +25296,75 @@ def main():
 
     # Parse only AFTER every command has been registered.
     args = parser.parse_args()
+    try:
+        # Mainnet operation is not authorized by network selection alone.
+        # Each allowlist has its own opt-in. blake-for-btc settlement is
+        # the only direction that may fund, claim, or refund.
+        if BLAKE_NETWORK == "main" and args.command != "mainnet-preflight":
+            if args.command in MAINNET_NEGOTIATION_COMMANDS:
+                if os.environ.get(
+                    "BLAKE_SWAP_MAINNET_NEGOTIATION"
+                ) != "1":
+                    raise ChainConfigurationError(
+                        "Mainnet negotiation is disabled."
+                    )
 
-    # The XBT wallet must never fall back to legacy signatures. Check the local
-    # config once before any command; a remote node is covered by the taker's
-    # funding check.
-    assert_no_walletoldsigs()
+                globals()["_MAINNET_NEGOTIATION_COMMAND"] = (
+                    args.command
+                )
 
-    args.func(args)
+            elif args.command in MAINNET_PUBLICATION_COMMANDS:
+                if os.environ.get(
+                    "BLAKE_SWAP_MAINNET_PUBLICATION"
+                ) != "1":
+                    raise ChainConfigurationError(
+                        "Mainnet marketplace publication is disabled."
+                    )
+
+                globals()["_MAINNET_PUBLICATION_COMMAND"] = (
+                    args.command
+                )
+
+            elif (
+                os.environ.get("BLAKE_SWAP_MAINNET_DISCOVERY") == "1"
+                and args.command in MAINNET_DISCOVERY_COMMANDS
+            ):
+                _MAINNET_DISCOVERY_ACTIVE = True
+
+                globals()["_MAINNET_DASHBOARD_ACTIVE"] = (
+                    args.command == "dashboard"
+                )
+
+            elif args.command in MAINNET_REVERSE_COMMANDS:
+                raise ChainConfigurationError(
+                    "Reverse mainnet acceptance is not enabled yet"
+                )
+
+            elif args.command in MAINNET_BLAKE_FOR_BTC_COMMANDS:
+                if os.environ.get(
+                    "BLAKE_SWAP_MAINNET_BLAKE_FOR_BTC"
+                ) != "1":
+                    raise ChainConfigurationError(
+                        "Mainnet blake-for-btc settlement is disabled. "
+                        "Set BLAKE_SWAP_MAINNET_BLAKE_FOR_BTC=1 to fund, "
+                        "claim, refund, and resume that direction only."
+                    )
+
+                _MAINNET_SETTLEMENT_ACTIVE = True
+
+            else:
+                raise ChainConfigurationError(
+                    "Mainnet command is not authorized. "
+                    "Settlement operations remain disabled."
+                )
+
+        args.func(args)
+    except ChainConfigurationError as exc:
+        print(
+            f"ERROR: {exc}",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
 
 
 if __name__ == "__main__":

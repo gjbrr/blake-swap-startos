@@ -1,3 +1,4 @@
+import { randomBytes } from 'crypto'
 import { sdk } from '../sdk'
 import { i18n } from '../i18n'
 import { getNostrRelayEnv } from '../file-models/nostrRelays'
@@ -170,6 +171,10 @@ export const createOffer = sdk.Action.withInput(
 
           'BLAKE_SWAP_AUTO_MINE=0',
           'BLAKE_SWAP_BLAKE_NETWORK=main',
+          'BLAKE_SWAP_MAINNET_DISCOVERY=1',
+          'BLAKE_SWAP_MAINNET_PUBLICATION=1',
+          'BLAKE_SWAP_MAINNET_NEGOTIATION=1',
+          'BLAKE_SWAP_MAINNET_BLAKE_FOR_BTC=1',
 
           `BLAKE_SWAP_BLAKE_RPC_URL=http://${blakeRpcAddr}/`,
           'BLAKE_SWAP_BLAKE_COOKIE_PATH=/mnt/bitcoind/.cookie',
@@ -190,6 +195,13 @@ export const createOffer = sdk.Action.withInput(
           String(input.btcSats),
           '--minutes',
           String(input.lifetimeMinutes),
+          // Mainnet publication refuses to sign an offer unless this
+          // request is stored on the package volume first. A new id
+          // is a new offer; the same id replays the same signed event.
+          '--request-id',
+          randomBytes(16).toString('hex'),
+          '--journal-dir',
+          '/data/publication-journal',
         ]),
     )
 
