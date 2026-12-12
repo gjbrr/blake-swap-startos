@@ -365,13 +365,13 @@ except Exception as exc:
             if (covered <= 0) {
               return {
                 result: 'failure',
-                message: `${chain} has published nothing yet (start ${status.start}, published to ${status.published_to})`,
+                message: `${chain} has published nothing yet (start ${String(status.start)}, published to ${String(status.published_to)})`,
               }
             }
 
             return {
               result: 'success',
-              message: `${chain} published ${covered} filters up to ${status.published_to}`,
+              message: `${chain} published ${covered} filters up to ${String(status.published_to)}`,
             }
           },
         },

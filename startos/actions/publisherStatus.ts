@@ -138,8 +138,8 @@ export const publisherStatus = sdk.Action.withoutInput(
         name: i18n('Chain'),
         description: chain,
         text:
-          `start ${status.start}, published to ${status.published_to}, ` +
-          `${status.covered_blocks} blocks in ${status.batches} batches`,
+          `start ${String(status.start)}, published to ${String(status.published_to)}, ` +
+          `${String(status.covered_blocks)} blocks in ${String(status.batches)} batches`,
         copyable: false,
       })
     }
